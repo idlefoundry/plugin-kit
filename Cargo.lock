@@ -1262,6 +1262,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "plugin-kit-dsp-scoreboard"
+version = "0.3.1"
+dependencies = [
+ "plugin-kit-rt",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "plugin-kit-learn"
 version = "0.3.1"
 dependencies = [

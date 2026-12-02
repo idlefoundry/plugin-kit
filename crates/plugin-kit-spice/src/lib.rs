@@ -162,8 +162,10 @@ impl Ngspice {
     /// returns their plots in the same order.
     pub fn run(&self, netlist: &str, analyses: &[&str], work: &Path) -> Result<Vec<Plot>, Error> {
         std::fs::create_dir_all(work).map_err(|e| Error::Io(e.to_string()))?;
-        let cir = work.join("circuit.cir");
-        let log = work.join("ngspice.log");
+        let circuit_name = "circuit.cir";
+        let log_name = "ngspice.log";
+        let cir = work.join(circuit_name);
+        let log = work.join(log_name);
         let mut text = String::with_capacity(netlist.len() + 512);
         text.push_str(netlist.trim_end());
         text.push_str("\n.control\nset filetype=binary\nset noaskquit\n");
@@ -190,8 +192,8 @@ impl Ngspice {
         let out = cmd
             .arg("-b")
             .arg("-o")
-            .arg(&log)
-            .arg(&cir)
+            .arg(log_name)
+            .arg(circuit_name)
             .current_dir(work)
             .output()
             .map_err(|e| Error::Io(format!("{}: {e}", self.path.display())))?;

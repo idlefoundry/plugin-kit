@@ -86,12 +86,15 @@ pub fn plugin_dir(name: &str) -> Result<PathBuf, String> {
 pub fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
     let parent = parent(path);
     std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    let mut builder = tempfile::Builder::new();
+    let builder = tempfile::Builder::new();
+    // (Only Unix sets permissions: elsewhere the builder is not changed, so not `mut`.)
     #[cfg(unix)]
-    {
+    let builder = {
         use std::os::unix::fs::PermissionsExt;
+        let mut builder = builder;
         builder.permissions(std::fs::Permissions::from_mode(0o666));
-    }
+        builder
+    };
     let mut temporary = builder
         .tempfile_in(parent)
         .map_err(|e| format!("{}: {e}", path.display()))?;

@@ -1490,3 +1490,33 @@ of the full stepper at 1/64 of the sample (first figure 0.033 V, the snap's samp
 8 kHz, where the snap fails one whole sample on either engine: with the retry none capped, the
 sample taken again once, within 5e-4 V of the full stepper at 1/1024 of the sample (first figure
 3.1e-4 V of 15 V). Clippy and rustfmt clean, on Linux.
+
+## K-AU-PRESET-NAME. The Audio Unit's preset name round-trips through its saved state (clap-wrapper change 8)
+
+**Agent decisions, 2026-12-03** (not separately approved), on branch
+`fix/auv2-preset-name-roundtrip` from the kit's main, and the same commit on
+`fix/auv2-preset-name-roundtrip-on-01a9c8b` from `01a9c8b` (PR #34's head, which Malleant pins
+to build on macOS); the vendored clap-wrapper is byte-identical at both, at `729103a` (the MC-79's
+pin) and at `41eb9d1` (Electric Keys' former pin):
+- **The defect was the kit's, in the wrapper**, not in the plug-ins: `auval -strict` sets a
+  custom preset name (`kAudioUnitProperty_PresentPreset`), reads the class info and expects
+  that name in it. The SDK's `AUBase` kept the host's preset, but `WrapAsAUV2::SaveState()`
+  saved a name of its own (`_current_program_name`, "Program"), which nothing set from the
+  host, so every plug-in passed with the warning "Preset name is not retained in retrieved
+  class data". The SDK is left as it is; the wrapper now reads and sets the SDK's present
+  preset, as the SDK's own `SaveState()` and `RestoreState()` do (`PATCHES.md`, change 8).
+- **Upstream's own fix, backported:** clap-wrapper fixed the same defect in `939ca780c6`
+  (2026-11-10, first in `v0.18.0`); change 8 is that commit line for line on the kit's `v0.16.0`,
+  so updating the vendored copy to `v0.18.0` or later drops it. Updating the whole wrapper
+  instead was not done here: two minor versions of other changes, each to be checked against
+  changes 1 to 7.
+- **The saved state's format is unchanged:** the same keys, the plug-in's state under
+  `kAUPresetDataKey` as before; only the name's value differs ("Untitled", the SDK's default,
+  until a host names a preset, where it was "Program"). Older states restore as before.
+
+**Evidence (the Mac, Apple silicon, macOS 27, 2026-12-03):** the same CLAP inside two
+components, one built with the wrapper before this change and one after: `auval -strict -v`
+on the MC-79 (`aumu MC79 IdlF`) and on Malleant (`aumu Mlnt IdlF`) each ended in
+`AU VALIDATION SUCCEEDED`, with the warning before and none after, the only line that differs;
+Electric Keys' new component (`aumu ElKy IdlF`) the same with none. pluginval 1.0.4 at
+strictness 10 on each component, its state and state-restoration tests among them: passed.

@@ -1,0 +1,23 @@
+[package]
+name = "plugin-kit-circuit-ota"
+description = "The shared circuit simulator with the fitted OTA API used by IF-20"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# A separate package keeps Ota and OtaP struct literals in existing consumers
+# source-compatible even when both circuit APIs are in the same Cargo graph.
+[lib]
+path = "../plugin-kit-circuit/src/lib.rs"
+
+[dependencies]
+libm.workspace = true
+serde = { workspace = true, features = ["rc"] }
+
+[features]
+prof = []
+
+[lints]
+workspace = true

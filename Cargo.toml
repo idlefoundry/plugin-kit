@@ -24,6 +24,7 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_
 [workspace.lints.rust]
 unsafe_code = "deny"
 missing_debug_implementations = "warn"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fitted_ota)"] }
 
 [workspace.lints.clippy]
 dbg_macro = "warn"

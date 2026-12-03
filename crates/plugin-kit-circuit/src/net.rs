@@ -720,6 +720,15 @@ impl Net {
                     b.cap(out, Node::Ground, o.cout, &what);
                     let ctrl = vec![b.lin(iabc).minus(&b.lin(vn)), b.lin(inp).minus(&b.lin(inn))];
                     let inj = vec![Builder::inj(iabc, vn), Builder::inj(Node::Ground, out)];
+                    #[cfg(fitted_ota)]
+                    let inj = if o.beta_in.is_finite() {
+                        let mut inj = inj;
+                        inj.push(Builder::inj(inp, vn));
+                        inj.push(Builder::inj(inn, vn));
+                        inj
+                    } else {
+                        inj
+                    };
                     b.elem(p, "", Dev::Ota(dev::OtaP::new(o)), ctrl, inj);
                     if o.pins.contains(&"v+") {
                         let vp = nodes[pin("v+")];

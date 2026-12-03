@@ -31,5 +31,11 @@ pub mod serial;
 pub mod sim;
 pub mod ss;
 
+/// A non-finite voltage at a circuit input is treated as silence.
+#[inline]
+fn source_voltage(value: f64) -> f64 {
+    if value.is_finite() { value } else { 0.0 }
+}
+
 #[cfg(test)]
 mod generic_tests;

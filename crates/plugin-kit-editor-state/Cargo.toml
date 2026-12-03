@@ -1,0 +1,11 @@
+[package]
+name = "plugin-kit-editor-state"
+description = "Editor clocks, shared stills, stepped drags, typed values, menus and preset browser state without a framework or look"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

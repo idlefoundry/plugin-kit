@@ -1944,7 +1944,7 @@ impl Live {
             let f = j as f64 / n as f64;
             let f0 = (j - 1) as f64 / n as f64;
             for (i, &(k, u0)) in self.srcs.iter().enumerate() {
-                let (a, b) = (self.w_start[i], u[k] - u0);
+                let (a, b) = (self.w_start[i], crate::source_voltage(u[k]) - u0);
                 self.u_sub[k] = u0 + a + (b - a) * f;
                 // A source's step: its value before it until the sub-step that holds it, which
                 // is corrected to it.
@@ -1952,8 +1952,7 @@ impl Live {
                     if f < fe {
                         self.u_sub[k] = old;
                     } else if f0 < fe {
-                        self.corr
-                            .push((i, (fe - f0) * rates[0].h, old - u0, u[k] - u0));
+                        self.corr.push((i, (fe - f0) * rates[0].h, old - u0, b));
                     }
                 }
             }
@@ -2046,7 +2045,7 @@ impl Live {
     /// taken in sub-steps, the one that holds the step corrected to it (as the metal bank's
     /// square waves come to the cowbell: their edges' times kept within the sample).
     pub fn edge(&mut self, k: usize, f: f64, old: f64) {
-        self.edges.push((k, f, old));
+        self.edges.push((k, f, crate::source_voltage(old)));
     }
 
     /// For the coming sub-step ([`Live::step_sub`], `h` long): input `k`'s step from `old` to
@@ -2055,7 +2054,12 @@ impl Live {
     pub fn edge_in_sub(&mut self, k: usize, delta: f64, old: f64, new: f64) {
         if let Some(i) = self.srcs.iter().position(|s| s.0 == k) {
             let u0 = self.srcs[i].1;
-            self.corr.push((i, delta, old - u0, new - u0));
+            self.corr.push((
+                i,
+                delta,
+                crate::source_voltage(old) - u0,
+                crate::source_voltage(new) - u0,
+            ));
         }
     }
 
@@ -2233,7 +2237,7 @@ impl Live {
         }
         tick!(t, 0);
         for (i, &(k, u0)) in self.srcs.iter().enumerate() {
-            self.w[i] = u[k] - u0;
+            self.w[i] = crate::source_voltage(u[k]) - u0;
         }
         self.free_outputs(r);
         tick!(t, 1);

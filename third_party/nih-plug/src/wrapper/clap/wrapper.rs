@@ -1030,6 +1030,11 @@ impl<P: ClapPlugin> Wrapper<P> {
 
         let start_idx = resume_from_event_idx as u32;
         let mut event: *const clap_event_header = clap_call! { in_=>get(in_, start_idx) };
+        // The lookahead below checks later events. The first event can also start a split,
+        // even if the host sent no events at the beginning of this audio block.
+        if (*event).time > current_sample_idx as u32 && stop_predicate(event) {
+            return Some(((*event).time as usize, start_idx as usize));
+        }
         for next_event_idx in (start_idx + 1)..num_events {
             if split_before(next_event_idx - 1, event) {
                 return Some(((*event).time as usize, (next_event_idx - 1) as usize));
@@ -3395,3 +3400,7 @@ unsafe fn query_host_extension<T>(
 #[cfg(test)]
 #[path = "visibility_tests.rs"]
 mod visibility_tests;
+
+#[cfg(test)]
+#[path = "automation_tests.rs"]
+mod automation_tests;

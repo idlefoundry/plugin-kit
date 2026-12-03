@@ -321,15 +321,18 @@ impl Stepper {
                 rec.pop();
             }
             let u0 = self.u_last.clone();
-            let u1 = u.to_vec();
+
             self.counters.resteps += 1;
             self.step_fine(|f, uu| {
                 for k in 0..uu.len() {
-                    uu[k] = u0[k] + (u1[k] - u0[k]) * f;
+                    uu[k] = u0[k] + (crate::source_voltage(u[k]) - u0[k]) * f;
                 }
             });
         }
-        self.u_last.copy_from_slice(u);
+        assert_eq!(self.u_last.len(), u.len());
+        for (last, &sample) in self.u_last.iter_mut().zip(u) {
+            *last = crate::source_voltage(sample);
+        }
     }
 
     /// One sample in `sub` steps, the inputs at each from `u_at(fraction of the sample)`
@@ -340,6 +343,9 @@ impl Stepper {
         let mut u = vec![0.0; self.nu];
         for k in 1..=self.sub {
             u_at(k as f64 / self.sub as f64, &mut u);
+            for sample in &mut u {
+                *sample = crate::source_voltage(*sample);
+            }
             self.advance(&rates[1], &u);
         }
         self.u_last.copy_from_slice(&u);
@@ -467,7 +473,7 @@ impl Stepper {
         }
         // Every output's value with the step's devices' remainders at zero.
         for k in 0..nu {
-            self.du[k] = u[k] - self.u0[k];
+            self.du[k] = crate::source_voltage(u[k]) - self.u0[k];
         }
         for o in 0..self.no {
             let mut s = self.y0[o];

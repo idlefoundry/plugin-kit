@@ -1570,16 +1570,16 @@ OSStatus WrapAsAUV2::SaveState(CFPropertyListRef *ptPList)
     CFRelease(tData);
     chunk.clear();
 
-    // The present preset's name, as the host last set it (kAudioUnitProperty_PresentPreset)
-    // or a restored state left it: the SDK's AUBase keeps it, and its own SaveState() saves
-    // it the same way. The SDK's getter retains the name for us.
-    AUPreset present{-1, nullptr};
+    // The name is the present preset's, as AUBase::SaveState writes it: the
+    // factory preset the host or the plugin chose last, or the name of the
+    // state restored last.
+    AUPreset present{};
     if (DispatchGetProperty(kAudioUnitProperty_PresentPreset, kAudioUnitScope_Global, 0, &present) ==
             noErr &&
-        present.presetName != nullptr)
+        present.presetName)
     {
       CFDictionarySetValue(*dict, CFSTR(kAUPresetNameKey), present.presetName);
-      CFRelease(present.presetName);
+      CFRelease(present.presetName);  // retained for the caller
     }
 
     *ptPList = static_cast<CFPropertyListRef>(dict.release());  // transfer ownership
@@ -1603,6 +1603,14 @@ OSStatus WrapAsAUV2::RestoreState(CFPropertyListRef plist)
   {
     return -1;
   }
+
+  // The saved name becomes the present preset, as in AUBase::RestoreState, so
+  // the next SaveState writes it again. Set before the state loads: a preset
+  // the plugin reports as loaded from it takes its place.
+  const void *pName = CFDictionaryGetValue(tDict, CFSTR(kAUPresetNameKey));
+  const bool hasName = pName && CFGetTypeID(CFTypeRef(pName)) == CFStringGetTypeID();
+  NewCustomPresetSet(AUPreset{-1, hasName ? static_cast<CFStringRef>(pName) : CFSTR("Untitled")});
+  PropertyChanged(kAudioUnitProperty_PresentPreset, kAudioUnitScope_Global, 0);
 
   // The state supersedes the parameter changes still waiting for a block.
   {
@@ -1658,16 +1666,6 @@ OSStatus WrapAsAUV2::RestoreState(CFPropertyListRef plist)
       param_rescan(CLAP_PARAM_RESCAN_VALUES);
     }
   }
-
-  // The state's preset name becomes the present preset's, as the SDK's AUBase::RestoreState()
-  // does ("Untitled" when the state has none), so that the host reads it back and the next
-  // SaveState() keeps it.
-  const void *pName = CFDictionaryGetValue(tDict, CFSTR(kAUPresetNameKey));
-  const AUPreset restored{-1, (pName != nullptr && CFGetTypeID(CFTypeRef(pName)) == CFStringGetTypeID())
-                                  ? static_cast<CFStringRef>(pName)
-                                  : CFSTR("Untitled")};
-  ausdk::AUBase::NewCustomPresetSet(restored);
-  PropertyChanged(kAudioUnitProperty_PresentPreset, kAudioUnitScope_Global, 0);
   return noErr;
 }
 

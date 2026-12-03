@@ -134,9 +134,13 @@ And one more, from `auval -strict` on the MC-79 and Malleant (2026-12-03), in
    read the old present preset back after a restore (and the old name leaked when replaced).
    Now `SaveState()` saves the present preset's name, read through the SDK's getter, and
    `RestoreState()` makes the state's name the present preset's ("Untitled" when it has none)
-   and reports the change, both as the SDK's own `AUBase::SaveState()` and `RestoreState()`
-   do; the wrapper's copy is gone. The plugin's state (`kAUPresetDataKey`) is saved and loaded
-   as before. auval (`-strict`) then ends with no warning.
+   (before the plugin loads the state, so a preset the plugin reports as loaded from it takes
+   its place) and reports the change, both as the SDK's own `AUBase::SaveState()` and
+   `RestoreState()` do; the wrapper's copy is gone. The plugin's state (`kAUPresetDataKey`) is
+   saved and loaded as before. auval (`-strict`) then ends with no warning. This is upstream's
+   own fix, commit `939ca780c6` ("AUv2: the saved state names the present preset, and a
+   restored state becomes it", 2026-11-10, first in tag `v0.18.0`), backported line for line;
+   an update to `v0.18.0` or later drops it.
 
 To update: copy the same paths from a newer tag (and the SDKs at the versions it then
 fetches), apply these changes again if upstream has not made its own, build the component

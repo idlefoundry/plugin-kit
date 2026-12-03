@@ -1505,6 +1505,11 @@ pin) and at `41eb9d1` (Electric Keys' former pin):
   host, so every plug-in passed with the warning "Preset name is not retained in retrieved
   class data". The SDK is left as it is; the wrapper now reads and sets the SDK's present
   preset, as the SDK's own `SaveState()` and `RestoreState()` do (`PATCHES.md`, change 8).
+- **Upstream's own fix, backported:** clap-wrapper fixed the same defect in `939ca780c6`
+  (2026-11-10, first in `v0.18.0`); change 8 is that commit line for line on the kit's `v0.16.0`,
+  so updating the vendored copy to `v0.18.0` or later drops it. Updating the whole wrapper
+  instead was not done here: two minor versions of other changes, each to be checked against
+  changes 1 to 7.
 - **The saved state's format is unchanged:** the same keys, the plug-in's state under
   `kAUPresetDataKey` as before; only the name's value differs ("Untitled", the SDK's default,
   until a host names a preset, where it was "Program"). Older states restore as before.

@@ -180,10 +180,6 @@ WrapAsAUV2::~WrapAsAUV2()
     _plugin->terminate();
     _plugin.reset();
   }
-  if (_current_program_name)
-  {
-    CFRelease(_current_program_name);
-  }
 }
 
 // the very very reduced state machine
@@ -1574,13 +1570,17 @@ OSStatus WrapAsAUV2::SaveState(CFPropertyListRef *ptPList)
     CFRelease(tData);
     chunk.clear();
 
-    if (_current_program_name == nullptr)
+    // The present preset's name, as the host last set it (kAudioUnitProperty_PresentPreset)
+    // or a restored state left it: the SDK's AUBase keeps it, and its own SaveState() saves
+    // it the same way. The SDK's getter retains the name for us.
+    AUPreset present{-1, nullptr};
+    if (DispatchGetProperty(kAudioUnitProperty_PresentPreset, kAudioUnitScope_Global, 0, &present) ==
+            noErr &&
+        present.presetName != nullptr)
     {
-      _current_program_name = CFStringCreateWithCString(NULL, "Program", kCFStringEncodingUTF8);
+      CFDictionarySetValue(*dict, CFSTR(kAUPresetNameKey), present.presetName);
+      CFRelease(present.presetName);
     }
-    // const char  *name = "blarb";
-    // mPlugin->getProgramName(name);
-    CFDictionarySetValue(*dict, CFSTR(kAUPresetNameKey), _current_program_name);
 
     *ptPList = static_cast<CFPropertyListRef>(dict.release());  // transfer ownership
 #endif
@@ -1641,12 +1641,6 @@ OSStatus WrapAsAUV2::RestoreState(CFPropertyListRef plist)
   }
 #endif
 
-  const void *pName = CFDictionaryGetValue(tDict, CFSTR(kAUPresetNameKey));
-  if (pName)
-  {
-    _current_program_name = CFStringCreateCopy(NULL, (CFStringRef)pName);
-  }
-
   CFDataRef tData = CFDataRef(pData);
 
   if (tData)
@@ -1664,6 +1658,16 @@ OSStatus WrapAsAUV2::RestoreState(CFPropertyListRef plist)
       param_rescan(CLAP_PARAM_RESCAN_VALUES);
     }
   }
+
+  // The state's preset name becomes the present preset's, as the SDK's AUBase::RestoreState()
+  // does ("Untitled" when the state has none), so that the host reads it back and the next
+  // SaveState() keeps it.
+  const void *pName = CFDictionaryGetValue(tDict, CFSTR(kAUPresetNameKey));
+  const AUPreset restored{-1, (pName != nullptr && CFGetTypeID(CFTypeRef(pName)) == CFStringGetTypeID())
+                                  ? static_cast<CFStringRef>(pName)
+                                  : CFSTR("Untitled")};
+  ausdk::AUBase::NewCustomPresetSet(restored);
+  PropertyChanged(kAudioUnitProperty_PresentPreset, kAudioUnitScope_Global, 0);
   return noErr;
 }
 

@@ -121,6 +121,23 @@ And one more, from the CA-72's R-AU-REMOTE-VISIBILITY (its `8474482`, 2026-10-18
    not dispatched"). A host's visible, hidden and reopened windows are checked in the host, not
    here.
 
+And one more, from `auval -strict` on the MC-79 and Malleant (2026-12-03), in
+`src/wrapasauv2.cpp` and `src/detail/auv2/auv2_base_classes.h`:
+
+8. **The preset name round-trips through the saved state.** auval sets a custom preset name
+   (`kAudioUnitProperty_PresentPreset`, number -1), reads the class info
+   (`kAudioUnitProperty_ClassInfo`) and expects that name in it; every plug-in passed with one
+   warning, "Preset name is not retained in retrieved class data". The SDK's `AUBase` keeps the
+   present preset (`NewCustomPresetSet()`), but the wrapper's `SaveState()` wrote a name of its
+   own instead (`_current_program_name`, "Program" until a state was restored), which nothing
+   set from the host's preset, and `RestoreState()` put a state's name only there, so the host
+   read the old present preset back after a restore (and the old name leaked when replaced).
+   Now `SaveState()` saves the present preset's name, read through the SDK's getter, and
+   `RestoreState()` makes the state's name the present preset's ("Untitled" when it has none)
+   and reports the change, both as the SDK's own `AUBase::SaveState()` and `RestoreState()`
+   do; the wrapper's copy is gone. The plugin's state (`kAUPresetDataKey`) is saved and loaded
+   as before. auval (`-strict`) then ends with no warning.
+
 To update: copy the same paths from a newer tag (and the SDKs at the versions it then
 fetches), apply these changes again if upstream has not made its own, build the component
 (`scripts/auv2.sh`), validate it (`scripts/validate.sh`: auval and pluginval, several runs),

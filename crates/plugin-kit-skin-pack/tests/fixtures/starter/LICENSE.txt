@@ -8,6 +8,5 @@ distribute and sell it, and packs made from it, under any licence you choose, wi
 The full legal code: https://creativecommons.org/publicdomain/zero/1.0/legalcode
 
 This dedication covers the starter's own files only. It does not cover the CA-72 plug-in, its
-code, its official panel's layout (packs/official/layout.toml in its repository) or its
-artwork, which are under the GNU General Public License, version 3 or later: a pack made from
-those is under the GPL too.
+code (dual-licensed under MIT OR Apache-2.0), Idle Foundry's trademarks, or commercial paid
+4K `.ifskin` skin packs (proprietary, All Rights Reserved; see `TRADEMARKS.md`).

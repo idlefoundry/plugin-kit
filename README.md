@@ -3,7 +3,9 @@
 The code Idle Foundry's circuit-derived plug-ins share: the [CA-72](https://github.com/idlefoundry/ca-72)
 and the plug-ins that follow it. Each plug-in models its own instrument's circuit; what they
 have in common, from measuring a render to the patched plug-in framework, lives here once,
-so that a fix made for one reaches them all. GPL-3.0-or-later, as the plug-ins are.
+so that a fix made for one reaches them all. Dual-licensed under MIT OR Apache-2.0
+(`LICENSE-MIT`, `LICENSE-APACHE`), with brand and paid 4K `.ifskin` skin pack terms in
+`TRADEMARKS.md`.
 
 **Status:** 0.3.0: the first pieces (`docs/decisions.md` K1), one ngspice runner for every lab
 (K2), and the update check, MIDI Learn and a patched softbuffer from the CA-72 (K3). The plug-ins
@@ -54,7 +56,7 @@ softbuffer = { git = "https://github.com/idlefoundry/plugin-kit", rev = "<commit
 
 A dependency's profiles are ignored, so a plug-in sets
 `[profile.dev.package.plugin-kit-analysis] opt-level = 3` itself. Its release
-archives the sources of its git dependencies, this repository among them, as the GPL asks.
+archives third-party notices and attributions as required by their licences.
 
 Tests that need ngspice skip without it unless `REQUIRE_NGSPICE` is set; `NGSPICE` names the
 binary when it is not found by itself (`crates/plugin-kit-spice`).
@@ -76,7 +78,8 @@ The vendored crates are not members of this workspace; the plug-ins build and te
 
 ## Credits and licences
 
-- nih-plug, by Robbert van der Helm (ISC; its VST3 bindings GPL-3.0).
+- nih-plug, by Robbert van der Helm (ISC; default-features disabled so its optional GPL-3.0
+  VST3 bindings are not built).
 - baseview, by the RustAudio contributors (MIT or Apache-2.0).
 - softbuffer, by the rust-windowing contributors (MIT or Apache-2.0).
 - clap-wrapper, by the Free Audio contributors (MIT); the CLAP headers (MIT); Apple's
@@ -84,5 +87,6 @@ The vendored crates are not members of this workspace; the plug-ins build and te
 - CPAL, by the RustAudio contributors (Apache-2.0); midir, by its contributors (MIT);
   crossbeam-channel (MIT or Apache-2.0); tempfile (MIT or Apache-2.0).
 
-Each keeps its licence in its folder. Everything else here is GPL-3.0-or-later
-(`LICENSE`), Copyright © 2026 Idle Foundry Ltd.
+Each keeps its licence in its folder. Everything else here is dual-licensed under
+`MIT OR Apache-2.0` (`LICENSE-MIT`, `LICENSE-APACHE`), Copyright © 2026 Idle Foundry Ltd.
+See `TRADEMARKS.md` for trademark and paid 4K `.ifskin` skin pack terms.

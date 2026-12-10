@@ -311,7 +311,7 @@ fn manifests_never_panic() {
 fn fonts_never_panic_or_hang() {
     let font = std::fs::read(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/tests/fixtures/urw-gothic/URWGothic-Book.otf"
+        "/tests/fixtures/jost/Jost-400-Book.ttf"
     ))
     .expect("the built-in font");
     // Its head kept, so that mutations reach its tables rather than only its signature.
@@ -319,6 +319,6 @@ fn fonts_never_panic_or_hang() {
         let _ = font::read(b);
         let mut r = Report::default();
         let files = Files::default();
-        font::check("fonts/f.otf", b, None, &files, &mut r);
+        font::check("fonts/f.ttf", b, None, &files, &mut r);
     });
 }

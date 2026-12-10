@@ -18,4 +18,4 @@ away or sell what you make from it, under any licence you choose.
 
 The whole format, its limits and its licensing rules: `docs/skin-packs.md` in the CA-72's
 repository. Note that Idle Foundry's trademarks and paid 4K `.ifskin` packs remain proprietary
-(`TRADEMARKS.md`); the plugin source code itself is `MIT OR Apache-2.0`.
+(`TRADEMARKS.md`); the plugin source code itself is `Apache-2.0`.

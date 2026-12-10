@@ -1,7 +1,7 @@
 # plugin-kit-agent
 
 Local agent transport for Idle Foundry instruments. Adapted from CA-72's agent transport,
-MIT OR Apache-2.0. This crate knows no engine, editor toolkit, parameter type or product name.
+Apache-2.0. This crate knows no engine, editor toolkit, parameter type or product name.
 
 An instrument supplies `Config` (identity, version, instructions and a table of `Tool`s).
 Its bridge binary constructs `Bridge::at`, optionally calls `choose`, then runs `mcp::serve`.

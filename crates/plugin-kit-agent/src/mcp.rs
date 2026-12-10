@@ -2,7 +2,7 @@
 //! one message a line. Its shape (the protocol revisions spoken, `initialize`, `tools/list`,
 //! `tools/call` answering a failed call as a result with `isError` rather than a JSON-RPC
 //! error, so that the agent reads why) follows the owner's DAW's MCP server (DAW-v3,
-//! `crates/daw-api/src/mcp.rs`, MIT OR Apache-2.0 as this is). Every tool is carried out by a
+//! `crates/daw-api/src/mcp.rs`, Apache-2.0 as this is). Every tool is carried out by a
 //! [`Backend`]: the bridge's, which passes it to a instrument (`bridge.rs`), or a test's.
 
 use serde_json::{Value, json};

@@ -4,9 +4,9 @@ Copyright (c) 2026 Idle Foundry Ltd.
 
 ## Source Code vs. Trademarks and Commercial Assets
 
-The source code in this repository is dual-licensed under the [MIT License](LICENSE-MIT)
-and the [Apache License, Version 2.0](LICENSE-APACHE) (`MIT OR Apache-2.0`), except where
-explicitly noted for third-party components in `third_party/` or `THIRD-PARTY-NOTICES.txt`.
+The source code in this repository is licensed under the [Apache License, Version 2.0](LICENSE)
+(`Apache-2.0`), except where explicitly noted for third-party components in `third_party/` or
+`THIRD-PARTY-NOTICES.txt`.
 
 **This open-source license does not grant any rights to Idle Foundry Ltd.'s trademarks,
 service marks, trade names, logos, or commercial artwork.**
@@ -40,8 +40,8 @@ The following marks, names, logos, and trade dress are trademarks of Idle Foundr
 Official commercial / store-distributed **4K `.ifskin` skin packs** (and any associated
 high-resolution 3D-rendered textures, studio photography, or visual artwork distributed
 separately through the Idle Foundry store or official releases) are **proprietary,
-All Rights Reserved** by Idle Foundry Ltd. They are **not** licensed under MIT or
-Apache-2.0 and may not be redistributed, resold, or bundled with third-party software
+All Rights Reserved** by Idle Foundry Ltd. They are **not** licensed under Apache-2.0
+and may not be redistributed, resold, or bundled with third-party software
 without express written permission from Idle Foundry Ltd.
 
 For trademark or licensing inquiries, please contact Idle Foundry Ltd.

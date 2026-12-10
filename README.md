@@ -3,9 +3,8 @@
 The code Idle Foundry's circuit-derived plug-ins share: the [CA-72](https://github.com/idlefoundry/ca-72)
 and the plug-ins that follow it. Each plug-in models its own instrument's circuit; what they
 have in common, from measuring a render to the patched plug-in framework, lives here once,
-so that a fix made for one reaches them all. Dual-licensed under MIT OR Apache-2.0
-(`LICENSE-MIT`, `LICENSE-APACHE`), with brand and paid 4K `.ifskin` skin pack terms in
-`TRADEMARKS.md`.
+so that a fix made for one reaches them all. Licensed under Apache-2.0 (`LICENSE`),
+with brand and paid 4K `.ifskin` skin pack terms in `TRADEMARKS.md`.
 
 **Status:** 0.3.0: the first pieces (`docs/decisions.md` K1), one ngspice runner for every lab
 (K2), and the update check, MIDI Learn and a patched softbuffer from the CA-72 (K3). The plug-ins
@@ -87,6 +86,6 @@ The vendored crates are not members of this workspace; the plug-ins build and te
 - CPAL, by the RustAudio contributors (Apache-2.0); midir, by its contributors (MIT);
   crossbeam-channel (MIT or Apache-2.0); tempfile (MIT or Apache-2.0).
 
-Each keeps its licence in its folder. Everything else here is dual-licensed under
-`MIT OR Apache-2.0` (`LICENSE-MIT`, `LICENSE-APACHE`), Copyright © 2026 Idle Foundry Ltd.
+Each keeps its licence in its folder. Everything else here is licensed under
+`Apache-2.0` (`LICENSE`), Copyright © 2026 Idle Foundry Ltd.
 See `TRADEMARKS.md` for trademark and paid 4K `.ifskin` skin pack terms.

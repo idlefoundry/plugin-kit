@@ -836,8 +836,6 @@ class WrapAsAUV2 : public ausdk::AUBase,
   clap_id _bypassParamID = CLAP_INVALID_ID;
   bool _isBypassed = false;
 
-  CFStringRef _current_program_name = 0;
-
   // ------------- for the MIDI output
   AUMIDIOutputCallbackStruct _midioutput_hostcallback = {nullptr, nullptr};
 #if AUSDK_MIDI2_AVAILABLE

@@ -435,14 +435,14 @@ fn undeclared_packs_load_but_need_declarations_to_be_listed() {
 fn a_font_with_no_licence_named_or_a_restrictive_one_goes_to_review() {
     let font = std::fs::read(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/tests/fixtures/urw-gothic/URWGothic-Book.otf"
+        "/tests/fixtures/jost/Jost-400-Book.ttf"
     ))
     .expect("the built-in font");
     let dir = pack("CC0-1.0");
-    write(dir.path(), "fonts/Gothic.otf", &font);
+    write(dir.path(), "fonts/TestFont.ttf", &font);
     let text = manifest("CC0-1.0", "").replace(
         "[declarations]",
-        "[[assets]]\npath = \"fonts/Gothic.otf\"\norigin = \"third-party\"\nsource = \"URW base 35\"\nlicense = \"AGPL-3.0-only WITH Font-exception-2.0\"\n\n[declarations]",
+        "[[assets]]\npath = \"fonts/TestFont.ttf\"\norigin = \"third-party\"\nsource = \"Synthetic test font\"\nlicense = \"AGPL-3.0-only WITH Font-exception-2.0\"\n\n[declarations]",
     );
     write(dir.path(), "skin.toml", text.as_bytes());
     let p = open(dir.path()).unwrap_or_else(|r| panic!("{r}"));

@@ -17,5 +17,5 @@ away or sell what you make from it, under any licence you choose.
    editor's settings key, under LOOK.
 
 The whole format, its limits and its licensing rules: `docs/skin-packs.md` in the CA-72's
-repository. Don't start from the official panel's layout or pictures unless your pack is under
-the GPL: they are.
+repository. Note that Idle Foundry's trademarks and paid 4K `.ifskin` packs remain proprietary
+(`TRADEMARKS.md`); the plugin source code itself is `Apache-2.0`.

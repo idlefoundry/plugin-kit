@@ -24,6 +24,7 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_
 [workspace.lints.rust]
 unsafe_code = "deny"
 missing_debug_implementations = "warn"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fitted_ota)"] }
 
 [workspace.lints.clippy]
 dbg_macro = "warn"
@@ -37,4 +38,16 @@ unwrap_used = "warn"
 opt-level = 3
 
 [profile.dev.package.libm]
+opt-level = 3
+
+# A skin pack's SVGs are drawn as a test against a time limit (plugin-kit-skin-pack's
+# `Limits::svg_test_ms`), set for resvg as the plug-ins build it. Unoptimised, the starter's own
+# drawing took 2 to 2.4 seconds on CI's runners, past the 2-second limit on all three systems.
+[profile.dev.package.resvg]
+opt-level = 3
+
+[profile.dev.package.tiny-skia]
+opt-level = 3
+
+[profile.dev.package.tiny-skia-path]
 opt-level = 3

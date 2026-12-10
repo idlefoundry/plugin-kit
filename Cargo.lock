@@ -1262,6 +1262,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "plugin-kit-circuit-ota"
+version = "0.3.1"
+dependencies = [
+ "libm",
+ "serde",
+]
+
+[[package]]
+name = "plugin-kit-editor-state"
+version = "0.3.1"
+
+[[package]]
 name = "plugin-kit-learn"
 version = "0.3.1"
 dependencies = [
@@ -1271,7 +1283,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "plugin-kit-library"
+version = "0.3.1"
+dependencies = [
+ "plugin-kit-settings",
+ "tempfile",
+]
+
+[[package]]
 name = "plugin-kit-materials"
+version = "0.3.1"
+dependencies = [
+ "resvg",
+]
+
+[[package]]
+name = "plugin-kit-pixels"
 version = "0.3.1"
 dependencies = [
  "resvg",
@@ -1297,6 +1324,15 @@ version = "0.3.1"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "plugin-kit-settings"
+version = "0.3.1"
+dependencies = [
+ "serde_json",
+ "tempfile",
+ "toml_edit 0.25.17+spec-1.1.0",
 ]
 
 [[package]]

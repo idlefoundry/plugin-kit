@@ -463,18 +463,9 @@ impl<D: HasDisplayHandle + ?Sized, W: HasWindowHandle + ?Sized> BufferInterface
                     damage
                         .iter()
                         .try_for_each(|rect| {
-                            let (src_x, src_y, dst_x, dst_y, width, height) = (|| {
-                                Some((
-                                    u16::try_from(rect.x).ok()?,
-                                    u16::try_from(rect.y).ok()?,
-                                    i16::try_from(rect.x).ok()?,
-                                    i16::try_from(rect.y).ok()?,
-                                    u16::try_from(rect.width.get()).ok()?,
-                                    u16::try_from(rect.height.get()).ok()?,
-                                ))
-                            })(
-                            )
-                            .ok_or(SoftBufferError::DamageOutOfRange { rect: *rect })?;
+                            let (x, y, width, height) = shm_damage_geometry(*rect)?;
+                            // Rect origins are nonnegative, so the signed coordinates also
+                            // fit the unsigned source fields.
                             imp.display
                                 .connection()
                                 .shm_put_image(
@@ -482,12 +473,12 @@ impl<D: HasDisplayHandle + ?Sized, W: HasWindowHandle + ?Sized> BufferInterface
                                     imp.gc,
                                     surface_width.get(),
                                     surface_height.get(),
-                                    src_x,
-                                    src_y,
+                                    x as u16,
+                                    y as u16,
                                     width,
                                     height,
-                                    dst_x,
-                                    dst_y,
+                                    x,
+                                    y,
                                     imp.depth,
                                     xproto::ImageFormat::Z_PIXMAP.into(),
                                     false,
@@ -1016,6 +1007,17 @@ impl<T, E: Into<PushBufferError>> PushResultExt<T, E> for Result<T, E> {
     }
 }
 
+/// Convert a damage rectangle to the coordinate and size fields of SHM PutImage.
+fn shm_damage_geometry(rect: Rect) -> Result<(i16, i16, u16, u16), SoftBufferError> {
+    let out_of_range = |_| SoftBufferError::DamageOutOfRange { rect };
+    Ok((
+        i16::try_from(rect.x).map_err(out_of_range)?,
+        i16::try_from(rect.y).map_err(out_of_range)?,
+        u16::try_from(rect.width.get()).map_err(out_of_range)?,
+        u16::try_from(rect.height.get()).map_err(out_of_range)?,
+    ))
+}
+
 /// Get the length that a slice needs to be to hold a buffer of the given dimensions.
 #[inline(always)]
 fn total_len(width: u16, height: u16) -> usize {
@@ -1026,4 +1028,72 @@ fn total_len(width: u16, height: u16) -> usize {
         .checked_mul(height)
         .and_then(|len| len.checked_mul(4))
         .unwrap_or_else(|| panic!("Dimensions are too large: ({} x {})", width, height))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shm_damage_accepts_protocol_limits() {
+        let rect = Rect {
+            x: 0,
+            y: i16::MAX as u32,
+            width: NonZeroU32::new(u32::from(u16::MAX)).unwrap(),
+            height: NonZeroU32::new(19).unwrap(),
+        };
+        assert_eq!(
+            shm_damage_geometry(rect).unwrap(),
+            (0, i16::MAX, u16::MAX, 19)
+        );
+
+        let rect = Rect {
+            x: rect.y,
+            y: rect.x,
+            width: rect.height,
+            height: rect.width,
+        };
+        assert_eq!(
+            shm_damage_geometry(rect).unwrap(),
+            (i16::MAX, 0, 19, u16::MAX)
+        );
+    }
+
+    #[test]
+    fn shm_damage_rejects_each_out_of_range_field() {
+        let valid = Rect {
+            x: 5,
+            y: 7,
+            width: NonZeroU32::new(13).unwrap(),
+            height: NonZeroU32::new(19).unwrap(),
+        };
+        let oversized_origin = (i16::MAX as u32) + 1;
+        let oversized_size = NonZeroU32::new(u32::from(u16::MAX) + 1).unwrap();
+        for rect in [
+            Rect {
+                x: oversized_origin,
+                ..valid
+            },
+            Rect {
+                y: oversized_origin,
+                ..valid
+            },
+            Rect {
+                width: oversized_size,
+                ..valid
+            },
+            Rect {
+                height: oversized_size,
+                ..valid
+            },
+        ] {
+            let error = shm_damage_geometry(rect).unwrap_err();
+            assert!(
+                matches!(&error, SoftBufferError::DamageOutOfRange { rect: rejected }
+                    if (rejected.x, rejected.y, rejected.width, rejected.height)
+                        == (rect.x, rect.y, rect.width, rect.height)),
+                "expected DamageOutOfRange for {rect:?}, got {error:?}"
+            );
+        }
+    }
 }

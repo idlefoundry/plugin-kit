@@ -75,6 +75,29 @@ plug-in's samples needs its reason and a measurement, in that plug-in's records 
 The vendored crates are not members of this workspace; the plug-ins build and test them
 (`plugin-kit-learn` builds nih-plug's core here, without its wrappers' features).
 
+### Ignored X11 tests on Linux
+
+Run these commands from the repository root on Linux. They require `xvfb-run`, `Xvfb`,
+`xauth`, and the X11 and Xlib-XCB development libraries.
+
+```sh
+xvfb-run -a cargo test --manifest-path third_party/baseview/Cargo.toml \
+  --test x11_expose --test x11_key_repeat -- --ignored --test-threads=1
+xvfb-run -a -s "-screen 0 1280x1024x24" cargo test \
+  --manifest-path third_party/softbuffer/Cargo.toml \
+  --no-default-features --features x11,x11-dlopen --test x11_present -- --ignored
+```
+
+Each command starts a private X server without a window manager. The baseview tests run
+serially because they share the server's keyboard and focus state.
+
+Softbuffer's X11 damage-rectangle unit tests run without a display.
+
+```sh
+cargo test --manifest-path third_party/softbuffer/Cargo.toml \
+  --no-default-features --features x11,x11-dlopen --lib
+```
+
 ## Credits and licences
 
 - nih-plug, by Robbert van der Helm (ISC; default-features disabled so its optional GPL-3.0

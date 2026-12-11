@@ -1015,6 +1015,182 @@ backend and vendoring issues are retained, not suppressed.
 `cargo clippy --manifest-path third_party/softbuffer/Cargo.toml --no-default-features
 --features x11,x11-dlopen --all-targets -- -D warnings` and softbuffer fmt: **exit 0**.
 
+## K-EDITOR-STORAGE. The preset library and the computer's settings, shared (the editor's machinery, round 1)
+
+**The owner, 2026-11-04** (the TR-808's D119): the TR-808's lead may change the kit as long as
+the CA-72 and the CA-74 are not broken. Here that means what is added sits beside what they use,
+and the CA-74, built against the new commit, passes its whole suite with every factory preset
+the same to the bit. `docs/brief-editor.md` stays the job's baseline.
+
+**Agent decisions, 2026-11-04 (not separately approved).** The job's split is
+`docs/editor-split.md`, made from the CA-72's public `main` (88575ba4) and the CA-74's (2ab6e04):
+what is general, what stays with each plug-in, and the later crates' interfaces in outline
+(`plugin-kit-pixels`, `plugin-kit-editor-state`). Arrangements, skin packs' slots, What's New
+and every drawing stay with the plug-ins. This round adds two crates and changes no existing
+one:
+- **`plugin-kit-library`**: the TOML preset library under the shared "Idle Foundry" folder,
+  factory sounds supplied and never written, user overlays, portable names (a clash reported,
+  never overwritten), search, tags and favourites, files written whole and moved into place.
+  A plug-in supplies a `PresetCodec`; its parameter list, player controls, versions,
+  migrations and tuning laws stay its own. Unchanged preset sections keep their bytes,
+  comments and line endings included (the CA-72's R-FX-PRESETS).
+- **`plugin-kit-settings`**: `settings.toml` beside the library, changed key by key under an
+  operating-system file lock after reading it again, unknown keys kept, a bad file left alone,
+  the whole file replaced at once. Defaults and schema stay with each plug-in.
+
+Both use only packages already in the kit's lockfile (`toml_edit` for parsing, `serde_json`,
+`tempfile`). Neither plug-in is switched to them yet. Each one's switch comes on a branch of its
+own, proven as the brief says.
+
+**Evidence (the Linux reference machine):** fmt; strict Clippy on the workspace and all
+targets; `cargo test --workspace` in debug: 172 passed, none failed, 3 ignored, 29 of them in the
+new crates (rerun by the lead for the new crates: 22 and 7 passed). **The CA-74 unbroken:** a
+scratch copy at its `main` pointed at this commit (exported, not committed), `cargo test
+--workspace --no-fail-fast` in debug: 818 passed, 1 failed, 90 ignored. The failure was the agent
+bridge's test (`an_agent_plays_notes_and_changes_settings_view_and_midi_learn`) hitting its
+15-second socket deadline during the parallel run on a heavily loaded machine; the same build
+passed it alone in 19.6 s, with no test or deadline changed. All 28 factory presets rendered the
+same sample for sample as at the kit's previous pin (41eb9d1): 4 s, 48 kHz, HI. The kit changes
+the CA-74 would also take from `main` since its pin touch X11 focus and presentation, not audio.
+Not run this round: macOS and Windows.
+
+## K-EDITOR-PIXELS. Frames drawn in part, one frame clock and shared still parts (the editor's machinery, round 2)
+
+**Agent decisions, 2026-11-04 (not separately approved), under the owner's condition of
+K-EDITOR-STORAGE.** Two more crates beside what the CA-72 and CA-74 use, no existing one
+changed, neither plug-in switched yet:
+- **`plugin-kit-pixels`**: damage rectangles added, merged by the caller's choice and clipped;
+  large mostly clear pictures laid only where they have pixels (`Sparse`); replacement and
+  source-over with one rounding; the frame turned into the window's pixels only within the
+  damage; a buffer-age helper that allows partial work only over a complete previous frame of
+  age one; the phosphor coverage (strokes, discs, three box passes, clipped tint). Repaint,
+  resize and presentation stay in each plug-in's window adapter; palettes, measurements and
+  layout stay with each plug-in (K5's rule). From the CA-72's R44, R48 and R58 to R60.
+- **`plugin-kit-editor-state`**, its first two modules: `clock`, one time source at most 30
+  frames a second, moved on by at most 50 ms at once, its interval kept through a rapid stop
+  and start (a regression test fails on the first version); `cache`, still parts built once for
+  an exact key (the caller, its appearance's generation and the scale), the build reserved
+  while it runs so that editors opening together share it, held by the editors and weakly by
+  the cache, its threads joined.
+
+**Evidence (the Linux reference machine):** fmt; strict Clippy on the workspace; the kit's whole
+suite in debug run serially: 194 passed, none failed, 3 ignored (22 tests new; rerun by the lead
+for the two crates). Among them, 600 randomised frame updates drawn in parts equal to the frame
+drawn whole, 500 sparse against dense clipping cases, conversion and blur against independent
+references. A first parallel run had two existing standalone device-listing tests fail their
+time assertions at a load above 100; both passed alone unchanged. **The CA-74 unbroken:** its
+scratch copy against this commit, in debug with ngspice required: 818 passed, 1 failed, 90
+ignored; the failure, `mcp_bridge::the_bridge_serves_mcp_and_survives_its_instance_and_its_client`,
+times a cancellation with fixed sleeps against the server's 100 ms poll, and passed alone in
+1.0 s with nothing changed; round 1's agent-bridge timeout passed in this run. All 28 factory
+presets the same sample for sample as at the kit's pin 41eb9d1. Not run: macOS and Windows.
+
+## K-EDITOR-STATE. Stepped drags, typed values, menus and the presets' browser as state (the editor's machinery, round 3)
+
+**Agent decisions, 2026-11-04 (not separately approved), under the owner's condition of
+K-EDITOR-STORAGE.** `plugin-kit-editor-state` gains five modules beside its `clock` and `cache`,
+still with no dependency of its own and no drawing; nothing either plug-in uses changed:
+- **`drag`**: a stepped control's position from its count, start, signed distance, distance a
+  step and a rate the caller picks (fine with a modifier); every position lies on a step (the
+  CA-72's R51).
+- **`text`** and **`value`**: a text field counting Unicode scalar values, its selection and
+  caret kept consistent, never truncating a prefix to a length limit; typed entry begun by a
+  caller-timed double click or directly, Enter returning a value only when the text was edited
+  and the caller's parse and clamp accept it (an unedited Enter keeps the exact value), Escape
+  leaving it (R52, R-KNOB-ENTRY).
+- **`menu`**: titles, group heads, items enabled or not and the current one marked; headings
+  never chosen; a measured menu fitted within the window (R34, R51).
+- **`browser`**: the presets' list and drawer as state over a snapshot of
+  `plugin-kit-library`'s entries: search, tag filters, ALL, FAVORITES, MINE and an optional
+  FACTORY, scrolling by measured rows, the keys' prompts as caller requests with completion
+  tokens so that a late reply to an old prompt is refused. The newer CA-72's prompt lifetime is
+  kept: a filter change keeps a prompt bound to its preset; deleting it, changing its origin or
+  choosing another preset ends it. Selection and prompts follow names and origins, never row
+  numbers. SAVE AS reports what it replaces; DELETE asks first; a repeated confirmation issues
+  no second operation. The CA-74's INIT and preset pads are optional caller actions.
+Drawing, units, validation, file input and output, host gestures, MIDI Learn and when to
+refresh stay with each plug-in.
+
+**Evidence (the Linux reference machine):** fmt; strict Clippy on the workspace; the kit's whole
+suite in debug, serially: 226 passed, none failed, 3 ignored (32 new; the crate's tests rerun by
+the lead: 36 and 7 passed); two scratch adapter tests against real library entries.
+**The CA-74 unbroken:** its scratch copy against this commit, in debug with ngspice required:
+819 passed, none failed, 90 ignored, both earlier timing-sensitive tests passing in the parallel
+run; its 28 factory presets the same to the bit as at the kit's pin 41eb9d1. Not run: macOS and
+Windows.
+
+## K-EDITOR-CA72-PROOF. The CA-72 on the new crates: the same to the bit, and where the kit's copies differ (the editor's machinery, round 4)
+
+**Agent decisions, 2026-11-04 (not separately approved).** As `docs/brief-editor.md` asks, the
+CA-72 was switched onto the four new crates on a branch of its own (`kit-editor`, from its
+`main` at 8d4c05b; not pushed or merged), keeping its own nih-plug and baseview. **The proof:**
+872 editor frames (both skins and letterings at 0.44 and 0.87 of the drawing, menus, the presets'
+prompts, MIDI Learn, typed values and the lower pages) the same byte for byte before and after,
+with one build label fixed on both sides and no pixel masked; its debug suite passes (166 panel
+and 738 plug-in tests), with the approval test and the frames-drawn-in-parts tests. Its wall
+timings at loads of 35 to 114 qualify nothing; its main thread's processor time over the frames
+example was the same within 2 % (13.1 to 13.3 s).
+
+**What switched:** text and typed values, stepped drags, menu fitting, the drawer's shared still
+parts, clipped replacement and source-over, the frame's conversion, the library's portable
+names, tags and format, and the settings' shared folder and locks.
+
+**What stayed in the CA-72, because the kit's copy behaves differently** (none of it changed in
+the kit this round): the preset codec and library transactions (the generic codec cannot carry
+the CA-72's opaque effects text or its rewrite rules); the browser (tags that disappear stay at
+its end in the CA-72, the kit sorts them; a refresh keeps a different top row); the deadline
+clock (the CA-72 paces on average over 15 ms callbacks, the kit strictly between ticks); damage
+(the CA-72 merges later and keeps rectangles' order); `Sparse` (the CA-72 divides by 256, the kit
+rounds by 255); coverage (an f32 radius and an unclamped box pass); the settings' schema and
+reading a newer file (the kit refuses it); the atomic writer (the CA-72 creates files 0664, the
+kit 0600).
+
+**Decided by the lead:** the released product's behaviour is the kit's to match, not the reverse:
+the kit's copies are unreleased and nothing uses them yet. The next round makes the kit's
+defaults the CA-72's where the CA-74 agrees or has no counterpart, offers a caller option only
+where the two plug-ins genuinely differ, and then completes the CA-72's switch.
+
+## K-EDITOR-RELEASED-DEFAULTS. Shared editor mechanisms match the released products
+
+2026-11-04, agent decision (not separately approved): round five implements the
+K-EDITOR-CA72-PROOF settlement. The four new editor crates use the released
+CA-72's behaviour by default wherever the CA-74 agrees or has no counterpart.
+The two justified options are CA-74's row-bound prompts and eager inclusive
+damage merging; source counterparts and records are in docs/editor-split.md.
+
+Preset transactions reconstruct recognised fields, move an owned filename
+before rewriting, and serialise within the process without a new library lock
+file. Raw-source and writer hooks carry caller-owned opaque sections. Browser
+ordering, focus and prompt state, deadline pacing, sparse division by 256,
+coverage, future-settings reading and file creation modes follow the released
+sources. Existing framework, audio, materials and standalone crates are unchanged.
+
+The CA-72 proof branch now delegates every retained mechanism. All 872 frame
+comparisons and 184 library files/read snapshots are byte- and hash-identical;
+all 28 CA-74 factory renders and its settings remain bit-identical. Kit debug
+results: 240 passed, none failed, three ignored. The CA-72 full run recorded
+1304 passed, one scheduler failure, 114 ignored; the CA-74 recorded 818 passed,
+one known cancellation race, 90 ignored. Both affected complete targets passed
+unchanged on retry. Neither full product run is claimed green. Approval and
+recomposition checks, eleven negative regressions against old sources, fmt and
+strict Clippy pass. Independent review verified the comparison artifacts and
+exports and found no blocking kit or adapter defect or private-path matches.
+
+The metadata helpers have a source-compatibility exception: explicit generic
+arguments now name an entry type, rather than its parameter payload. Type
+inference remains compatible; no reviewed consumer uses the old explicit form.
+Codec callbacks under a mutating library transaction must not synchronously
+start another mutating library operation, including one on another library:
+the shared process-wide mutex is non-reentrant. Both constraints are documented.
+
+The CA-72 branch is a review proof with a separately exported local kit, not a
+release-ready dependency arrangement. No CA-72 main merge is authorised here.
+Olifant adoption requires focused codec, metadata rewrite, malformed-overlay,
+rename-failure and renderer checks before moving its pin; its manual player-field
+exclusion already works, and it currently uses neither shared browser nor glow.
+No macOS, Windows, real-host, ignored-test or qualified performance result is
+claimed by this round.
+
 ## K-SLOT-COUNT. A machine may set its own number of ngspice slots
 
 **Owner decision, 2026-11-04** (ARP 2600 D37): the idle Windows machine may run 12 ngspice

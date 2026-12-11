@@ -86,6 +86,7 @@ pub fn plugin_dir(name: &str) -> Result<PathBuf, String> {
 pub fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
     let parent = parent(path);
     std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = tempfile::Builder::new();
     #[cfg(unix)]
     {

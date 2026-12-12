@@ -29,8 +29,8 @@ pub fn copy(dst: &mut Pixmap, src: &Pixmap, at: (i32, i32), clip: Rect) {
 }
 
 /// Source-over inside `clip`, with `src`'s top left at `at`. Both pixmaps are premultiplied.
-/// From the CA-72's `glow::lay` and editor composition; [`crate::Sparse`] uses the same
-/// rounded integer arithmetic, so choosing a sparse picture changes no pixel.
+/// Dense composition rounds the destination term to the nearest byte after dividing by 255.
+/// [`crate::Sparse`] uses a different rounding rule.
 pub fn over(dst: &mut Pixmap, src: &Pixmap, at: (i32, i32), clip: Rect) {
     let Some(r) = place(dst, src, at, clip) else {
         return;
@@ -41,18 +41,81 @@ pub fn over(dst: &mut Pixmap, src: &Pixmap, at: (i32, i32), clip: Rect) {
 }
 
 pub(crate) fn blend(dst: &mut [u8], src: &[u8]) {
-    for (d, s) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
-        match s[3] {
-            0 => {}
-            255 => d.copy_from_slice(s),
-            alpha => {
-                let keep = 255 - u16::from(alpha);
-                for c in 0..4 {
-                    d[c] = (u16::from(s[c]) + (u16::from(d[c]) * keep + 127) / 255) as u8;
-                }
-            }
+    let (dst, _) = dst.as_chunks_mut::<4>();
+    let (src, _) = src.as_chunks::<4>();
+    // Start the blocks of a long row on a cache line of `dst`, so a block blended in
+    // a sparse layer dirties one line rather than two. Short rows, such as a
+    // sprite's, keep all their pixels in blocks.
+    let head = if dst.len() >= 256 {
+        dst.as_ptr().align_offset(64).min(dst.len())
+    } else {
+        0
+    };
+    let (dst_head, dst) = dst.split_at_mut(head);
+    let (src_head, src) = src.split_at(head.min(src.len()));
+    let (dst_blocks, dst_rest) = dst.as_chunks_mut::<16>();
+    let (src_blocks, src_rest) = src.as_chunks::<16>();
+    for (d, s) in dst_blocks.iter_mut().zip(src_blocks) {
+        // A transparent block of 16 is skipped and an opaque one copied without
+        // visiting its pixels.
+        const ALPHAS: u64 = 0xff00_0000_ff00_0000;
+        let (any, all) = alpha_bounds(s);
+        if any & ALPHAS == 0 {
+            continue;
+        }
+        if all & ALPHAS == ALPHAS {
+            d.copy_from_slice(s);
+            continue;
+        }
+        // No branch per pixel, so the block vectorises across pixels.
+        for (d, s) in d.iter_mut().zip(s) {
+            *d = blend_pixel(*d, *s);
         }
     }
+    let ends = dst_head.iter_mut().zip(src_head);
+    for (d, s) in ends.chain(dst_rest.iter_mut().zip(src_rest)) {
+        if s[3] != 0 {
+            *d = blend_pixel(*d, *s);
+        }
+    }
+}
+
+/// OR and AND of a block's pixels, two little-endian pixels per word. The alpha bytes of
+/// the results are the OR and AND of the block's alphas.
+#[inline(always)]
+fn alpha_bounds(s: &[[u8; 4]; 16]) -> (u64, u64) {
+    s.as_flattened()
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .fold((0, u64::MAX), |(o, a), p| {
+            let w = u64::from_le_bytes(*p);
+            (o | w, a & w)
+        })
+}
+
+/// Source-over of one premultiplied pixel, two channels per 32-bit multiply.
+///
+/// Each 16-bit lane holds one channel `d` times `keep = 255 - alpha`. With
+/// `t = d * keep + 128`, the rounded division by 255 is `(t + (t >> 8)) >> 8`; the
+/// largest lane sum is 65407, so no lane carries into the next. Zero alpha keeps the
+/// destination exactly (`d * 255 / 255`) and masks out any stray source RGB; alpha 255
+/// keeps nothing, so the source is copied. Each final lane holds at most 510 and
+/// masking it wraps the byte as the original `u8` cast did.
+#[inline(always)]
+fn blend_pixel(d: [u8; 4], s: [u8; 4]) -> [u8; 4] {
+    const LANES: u32 = 0x00ff_00ff;
+    let (dw, sw) = (u32::from_le_bytes(d), u32::from_le_bytes(s));
+    let alpha = sw >> 24;
+    let keep = 255 - alpha;
+    let sw = if alpha == 0 { 0 } else { sw };
+    let retained = |lanes: u32| {
+        let t = lanes * keep + 0x0080_0080;
+        ((t + ((t >> 8) & LANES)) >> 8) & LANES
+    };
+    let rb = ((sw & LANES) + retained(dw & LANES)) & LANES;
+    let ga = (((sw >> 8) & LANES) + retained((dw >> 8) & LANES)) & LANES;
+    (rb | (ga << 8)).to_le_bytes()
 }
 
 /// Turn only the damage into window words `0xffRRGGBB`, a row at a time (CA-72's window
@@ -68,18 +131,18 @@ pub fn convert(source: &Pixmap, target: &mut [u32], damage: &Damage) -> Result<(
         return Err("the window buffer is smaller than the frame");
     }
     let w = source.width() as usize;
-    for r in damage.clipped(Rect::pixmap(source)).rects() {
+    // Eagerly merged rectangles are already separated by more than their gap.
+    // Clipping can only shrink them, so no second merge or temporary list is needed.
+    let bounds = Rect::pixmap(source);
+    for r in damage.rects().iter().filter_map(|r| r.intersection(bounds)) {
         for y in r.top..r.bottom {
             let start = y as usize * w + r.left as usize;
             let end = y as usize * w + r.right as usize;
             for (d, s) in target[start..end]
                 .iter_mut()
-                .zip(source.data()[start * 4..end * 4].chunks_exact(4))
+                .zip(source.data()[start * 4..end * 4].as_chunks::<4>().0)
             {
-                *d = 0xff00_0000
-                    | (u32::from(s[0]) << 16)
-                    | (u32::from(s[1]) << 8)
-                    | u32::from(s[2]);
+                *d = 0xff00_0000 | (u32::from_be_bytes(*s) >> 8);
             }
         }
     }

@@ -119,20 +119,17 @@ mod tests {
 
     #[test]
     fn interlaced_png_is_validated_whole_and_rejected_when_truncated() {
-        let mut out = Vec::new();
-        {
-            let mut e = png::Encoder::new(&mut out, 37, 29);
-            e.set_color(png::ColorType::Rgba);
-            e.set_depth(png::BitDepth::Eight);
-            e.set_adaptive_filter(png::AdaptiveFilterType::Adaptive);
-            // Set Adam7 interlacing via raw IHDR? png::Encoder exposes no direct interlace setter
-            // in 0.17 without raw header; validate odd dimensions + truncated tail rejection.
-            let mut writer = e.write_header().expect("header");
-            let data: Vec<u8> = (0..37 * 29 * 4).map(|i| (i % 251) as u8).collect();
-            writer.write_image_data(&data).expect("data");
-        }
+        // A 37×29 grayscale checkerboard, filter 0 on each row of all seven Adam7 passes.
+        let out: &[u8] = &[
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 37, 0, 0, 0, 29,
+            8, 0, 0, 0, 1, 127, 219, 202, 137, 0, 0, 0, 25, 73, 68, 65, 84, 120, 218, 99, 96, 24,
+            5, 100, 129, 255, 24, 96, 84, 8, 33, 52, 10, 71, 33, 42, 4, 0, 41, 74, 22, 7, 124, 113,
+            164, 212, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+        ];
         let limits = Limits::default();
-        assert_eq!(decode(&out, &limits), Ok((37, 29)));
+        assert!(read(out, &limits).expect("header").info().interlaced);
+        assert_eq!(decode(out, &limits), Ok((37, 29)));
+        assert!(decode(&out[..56], &limits).is_err()); // cut inside IDAT
         assert!(decode(&out[..out.len() - 4], &limits).is_err());
     }
 }

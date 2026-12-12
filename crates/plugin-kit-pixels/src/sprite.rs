@@ -26,28 +26,35 @@ fn chord(cx: f32, x0: i32, x1: i32, r2: f32, dy: f32, pad: f32) -> Option<(i32, 
 }
 
 #[inline(always)]
-fn clip_axis(v0: i32, dv: i32, lim: i32, lo: &mut i32, hi: &mut i32) {
-    if dv == 0 {
-        if !(0..lim).contains(&v0) {
-            *lo = *hi;
-        }
-    } else if dv > 0 {
-        if v0 < 0 {
-            *lo = (*lo).max((-v0 + dv - 1) / dv);
-        }
-        if v0 >= lim {
-            *lo = *hi;
-        } else {
-            *hi = (*hi).min((lim - 1 - v0) / dv + 1);
-        }
-    } else if v0 < 0 {
+fn clip_axis(v0: f64, dv: f64, lim: f64, lo: &mut i32, hi: &mut i32) {
+    // Solve 0 <= v0 + k * dv < lim for integer k before quantising the
+    // sampler step. Rounding 1/scale first can move a pixel on either edge.
+    if dv > 0.0 {
+        *lo = (*lo).max((-v0 / dv).ceil() as i32);
+        *hi = (*hi).min(((lim - v0) / dv).ceil() as i32);
+    } else if dv < 0.0 {
+        *lo = (*lo).max((((lim - v0) / dv).floor() + 1.0) as i32);
+        *hi = (*hi).min(((-v0 / dv).floor() + 1.0) as i32);
+    } else if !(0.0..lim).contains(&v0) {
         *lo = *hi;
+    }
+}
+
+// Keep extra precision for long rotated spans and room for dimensions beyond 32767.
+const FRAC_BITS: u32 = 30;
+const ONE: i64 = 1 << FRAC_BITS;
+
+/// After footprint clipping and the half-texel shift, the first tap can be -1
+/// and the second can be one past the end. Repeat the edge texel in either case.
+#[inline(always)]
+fn taps(t: i64, last: usize) -> (usize, usize, u64) {
+    let i = t >> FRAC_BITS;
+    let f = (t >> (FRAC_BITS - 8)) & 255;
+    if (i as usize) < last {
+        (i as usize, i as usize + 1, f as u64)
     } else {
-        let ad = -dv;
-        if v0 >= lim {
-            *lo = (*lo).max((v0 - lim + ad) / ad);
-        }
-        *hi = (*hi).min(v0 / ad + 1);
+        let edge = if i < 0 { 0 } else { last };
+        (edge, edge, 0)
     }
 }
 
@@ -255,67 +262,64 @@ impl SpriteCell {
             return;
         }
 
-        let a = cos * 65536.0 / scale;
-        let b = sin * 65536.0 / scale;
-        if !a.is_finite() || !b.is_finite() || a.abs() > 1e8 || b.abs() > 1e8 {
-            return;
-        }
-        let (du, dv) = (a.round() as i32, (-b).round() as i32);
-        let lim_u = ((self.width - 1) as i32) << 16;
-        let lim_v = ((self.height - 1) as i32) << 16;
-        let max_ix = (self.width - 2) as usize;
-        let max_iy = (self.height - 2) as usize;
+        // Clip in scaled cell coordinates. The inner loop only needs fixed-point
+        // additions and the usual 8-bit weights for the packed bilinear blend.
+        let (cos, sin, scale) = (f64::from(cos), f64::from(sin), f64::from(scale));
+        let lim_u = f64::from(self.width) * scale;
+        let lim_v = f64::from(self.height) * scale;
+        let step = ONE as f64 / scale;
+        let du = (cos * step).round() as i64;
+        let dv = (-sin * step).round() as i64;
+        let max_ix = (self.width - 1) as usize;
+        let max_iy = (self.height - 1) as usize;
         let cw = self.width as usize;
-        let half_x = (self.width as f32 - 1.0) * 0.5 * 65536.0;
-        let half_y = (self.height as f32 - 1.0) * 0.5 * 65536.0;
         let r2 = (rad + 1.5) * (rad + 1.5);
         let stride = dst.width() as usize;
         let dst_pixels = dst.data_mut().as_chunks_mut::<4>().0;
 
         for j in r.top..r.bottom {
-            let dy = j as f32 + 0.5 - cy;
-            let Some((rx0, rx1)) = chord(cx, r.left, r.right, r2, dy, 0.5) else {
+            let dy = f64::from(j) + 0.5 - f64::from(cy);
+            // Anchor the fixed-point walk at the same chord origin for every
+            // dirty rectangle. Restarting it at a clip edge changes weights.
+            let Some((rx0, rx1)) = chord(cx, shape.left, r.right, r2, dy as f32, 0.5) else {
                 continue;
             };
-            let dx = rx0 as f32 + 0.5 - cx;
-            let u0 = (half_x + a * dx + b * dy).round() as i32;
-            let v0 = (half_y - b * dx + a * dy).round() as i32;
-            let (mut k0, mut k1) = (0i32, rx1 - rx0);
-            clip_axis(u0, du, lim_u, &mut k0, &mut k1);
-            clip_axis(v0, dv, lim_v, &mut k0, &mut k1);
+            let dx = f64::from(rx0) + 0.5 - f64::from(cx);
+            let u0 = lim_u * 0.5 + (cos * dx + sin * dy);
+            let v0 = lim_v * 0.5 + (cos * dy - sin * dx);
+            let (mut k0, mut k1) = ((r.left - rx0).max(0), rx1 - rx0);
+            clip_axis(u0, cos, lim_u, &mut k0, &mut k1);
+            clip_axis(v0, -sin, lim_v, &mut k0, &mut k1);
             if k0 >= k1 {
                 continue;
             }
-            let (mut u, mut v) = (u0 + k0 * du, v0 + k0 * dv);
+            let mut u = (u0 * step).round() as i64 + i64::from(k0) * du - ONE / 2;
+            let mut v = (v0 * step).round() as i64 + i64::from(k0) * dv - ONE / 2;
             let start = j as usize * stride + (rx0 + k0) as usize;
             let out = &mut dst_pixels[start..start + (k1 - k0) as usize];
             if dv == 0 {
-                let iy = ((v as u32 >> 16) as usize).min(max_iy);
-                let fy = ((v >> 8) & 255) as u64;
+                let (iy, jy, fy) = taps(v, max_iy);
                 let r0 = &self.pixels[iy * cw..(iy + 1) * cw];
-                let r1 = &self.pixels[(iy + 1) * cw..(iy + 2) * cw];
+                let r1 = &self.pixels[jy * cw..(jy + 1) * cw];
                 for px in out {
-                    let ix = ((u as u32 >> 16) as usize).min(max_ix);
-                    let fx = ((u >> 8) & 255) as u64;
+                    let (ix, jx, fx) = taps(u, max_ix);
                     u += du;
-                    stamp_px(px, r0[ix], r0[ix + 1], r1[ix], r1[ix + 1], fx, fy);
+                    stamp_px(px, r0[ix], r0[jx], r1[ix], r1[jx], fx, fy);
                 }
             } else {
                 for px in out {
-                    let ix = ((u as u32 >> 16) as usize).min(max_ix);
-                    let iy = ((v as u32 >> 16) as usize).min(max_iy);
-                    let fx = ((u >> 8) & 255) as u64;
-                    let fy = ((v >> 8) & 255) as u64;
+                    let (ix, jx, fx) = taps(u, max_ix);
+                    let (iy, jy, fy) = taps(v, max_iy);
                     u += du;
                     v += dv;
                     let row0 = iy * cw;
-                    let row1 = row0 + cw;
+                    let row1 = jy * cw;
                     stamp_px(
                         px,
                         self.pixels[row0 + ix],
-                        self.pixels[row0 + ix + 1],
+                        self.pixels[row0 + jx],
                         self.pixels[row1 + ix],
-                        self.pixels[row1 + ix + 1],
+                        self.pixels[row1 + jx],
                         fx,
                         fy,
                     );

@@ -326,14 +326,14 @@ impl Coverage {
         let byte = |v: f32| (v + 0.5_f32.next_down()) as u8;
         let tint_pixel = |c: f32, px: &mut [u8; 4]| {
             let a = c * opacity;
-            if a <= 0.0 {
-                return;
+            // Like the block check below, skip NaN as well as unlit coverage.
+            if a > 0.0 {
+                let keep = 1.0 - a;
+                px[0] = byte(sr * a + f32::from(px[0]) * keep);
+                px[1] = byte(sg * a + f32::from(px[1]) * keep);
+                px[2] = byte(sb * a + f32::from(px[2]) * keep);
+                px[3] = byte(255.0 * a + f32::from(px[3]) * keep);
             }
-            let keep = 1.0 - a;
-            px[0] = byte(sr * a + f32::from(px[0]) * keep);
-            px[1] = byte(sg * a + f32::from(px[1]) * keep);
-            px[2] = byte(sb * a + f32::from(px[2]) * keep);
-            px[3] = byte(255.0 * a + f32::from(px[3]) * keep);
         };
         let dst_pixels = dst.data_mut().as_chunks_mut::<4>().0;
 

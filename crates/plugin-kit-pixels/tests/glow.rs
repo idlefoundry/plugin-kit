@@ -239,6 +239,22 @@ fn blur_preserves_half_opacity_tint_at_the_rounding_boundary() {
 }
 
 #[test]
+fn tint_skips_nan_coverage_in_a_lit_block_and_in_the_tail() {
+    let mut mask = Coverage::new(17, 1).expect("mask");
+    mask.data_mut()[0] = f32::NAN;
+    mask.data_mut()[1] = 1.0;
+    mask.data_mut()[16] = f32::NAN;
+    let mut dst = Pixmap::new(17, 1).expect("frame");
+    dst.fill(plugin_kit_pixels::tiny_skia::Color::from_rgba8(
+        14, 58, 90, 180,
+    ));
+    let mut want = dst.clone();
+    want.data_mut()[4..8].copy_from_slice(&[18, 30, 42, 255]);
+    mask.tint(&mut dst, [18, 30, 42], 1.0, (0, 0));
+    assert_eq!(dst, want);
+}
+
+#[test]
 fn tint_blocks_and_tail_match_scalar_rounding_including_half_boundaries() {
     let mut c = Coverage::new(51, 257).expect("mask");
     let mut base = Pixmap::new(51, 257).expect("frame");

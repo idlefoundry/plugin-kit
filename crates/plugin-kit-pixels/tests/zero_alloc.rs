@@ -115,6 +115,9 @@ fn all_hot_frame_paths_perform_zero_heap_allocations_with_verified_negative_cont
     let mut strip = Pixmap::new(1, 32).expect("strip");
     strip.fill(Color::WHITE);
     let strip = SpriteCell::from_pixmap(&strip);
+    let mut tile = Pixmap::new(16, 16).expect("tile");
+    tile.fill(Color::from_rgba8(80, 160, 240, 144));
+    let tile = SpriteCell::from_pixmap(&tile);
     let mut dmg_scratch = Damage::new();
     dmg_scratch.reserve(16);
     let mut out_rects: Vec<Rect> = Vec::with_capacity(16);
@@ -145,6 +148,8 @@ fn all_hot_frame_paths_perform_zero_heap_allocations_with_verified_negative_cont
             compact.over_damage(&mut frame, (0, 0), damage);
         }
         strip.stamp(&mut frame, [80.0, 90.0], 2.5, 0.71, full);
+        tile.stamp(&mut frame, [96.0, 96.0], 8.0, 0.0, full);
+        tile.stamp(&mut frame, [0.0, 32.0], 8.0, 0.73, full);
 
         // Stack AA rasterizer (narrow + full 4K width!).
         raster::fill_rect_clipped(

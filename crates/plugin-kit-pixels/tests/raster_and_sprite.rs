@@ -534,8 +534,188 @@ fn convert_scaled_matches_scalar_reference_across_scales_regions_and_wide_tiles(
     assert!(short.iter().all(|&w| w == 0x1111_2222));
 }
 
+// Inverse-map every destination pixel independently, without scanline clipping,
+// fixed-point stepping, packed lanes or any production sampling/blending helpers.
+fn scalar_stamp(
+    src: &Pixmap,
+    dst: &mut Pixmap,
+    center: [f32; 2],
+    scale: f32,
+    angle: f32,
+    clip: Rect,
+) {
+    let (sin, cos) = angle.sin_cos();
+    let (sin, cos) = (f64::from(sin), f64::from(cos));
+    let (w, h) = (src.width() as usize, src.height() as usize);
+    let stride = dst.width() as usize;
+    let lerp = |a: u32, b: u32, f: u32| (a * (256 - f) + b * f + 128) / 256;
+    for (i, dst) in dst.data_mut().chunks_exact_mut(4).enumerate() {
+        let (x, y) = ((i % stride) as i32, (i / stride) as i32);
+        if x < clip.left || x >= clip.right || y < clip.top || y >= clip.bottom {
+            continue;
+        }
+        let dx = f64::from(x) + 0.5 - f64::from(center[0]);
+        let dy = f64::from(y) + 0.5 - f64::from(center[1]);
+        let u = (dx * cos + dy * sin) / f64::from(scale) + w as f64 / 2.0;
+        let v = (dy * cos - dx * sin) / f64::from(scale) + h as f64 / 2.0;
+        if !(0.0..w as f64).contains(&u) || !(0.0..h as f64).contains(&v) {
+            continue;
+        }
+        let u = (u - 0.5).clamp(0.0, (w - 1) as f64);
+        let v = (v - 0.5).clamp(0.0, (h - 1) as f64);
+        let (x0, y0) = (u as usize, v as usize);
+        let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1));
+        let (fx, fy) = ((u.fract() * 256.0) as u32, (v.fract() * 256.0) as u32);
+        let sample = |c: usize| {
+            let tap = |x: usize, y: usize| u32::from(src.data()[4 * (y * w + x) + c]);
+            let row = |y| lerp(tap(x0, y), tap(x1, y), fx);
+            lerp(row(y0), row(y1), fy)
+        };
+        let keep = 255 - sample(3);
+        for (c, d) in dst.iter_mut().enumerate() {
+            *d = (sample(c) + (u32::from(*d) * keep + 127) / 255) as u8;
+        }
+    }
+}
+
 #[test]
 fn sprite_cell_stamp_matches_scalar_reference_and_slices_grid() {
+    use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI};
+    let mut rng = Rng(0x51a7_4e11);
+    for (w, h, scale) in [
+        (2, 2, 1.0),
+        (8, 8, 1.0),
+        (32, 2, 1.0),
+        (16, 16, 1.0),
+        (16, 16, 8.0),
+        (32, 1, 1.0),
+        (1, 32, 1.0),
+        (1, 1, 1.0),
+    ] {
+        // The second cell has distinct edges, including a translucent corner.
+        let mut sheet = rng.picture(2 * w, h);
+        sheet.data_mut()[4 * w as usize..][..4].copy_from_slice(&[91, 37, 15, 128]);
+        let src = sheet
+            .clone_rect(
+                plugin_kit_pixels::tiny_skia::IntRect::from_xywh(w as i32, 0, w, h).expect("cell"),
+            )
+            .expect("source");
+        let cells = SpriteCell::slice_grid(&sheet, w, h, 2, 2);
+        let center = [96.3, 95.7];
+        for angle in [0.0, FRAC_PI_4, FRAC_PI_2, PI, 0.73, -1.42] {
+            for clip in [Rect::new(-2, -2, 195, 195), Rect::new(95, 95, 130, 135)] {
+                let mut got = Pixmap::new(192, 192).expect("frame");
+                got.fill(Color::from_rgba8(32, 36, 42, 255));
+                let mut want = got.clone();
+                cells[1].stamp(&mut got, center, scale, angle, clip);
+                scalar_stamp(&src, &mut want, center, scale, angle, clip);
+                assert_eq!(
+                    diff_pixels(&got, &want),
+                    0,
+                    "{w}x{h} scale={scale} angle={angle} {clip:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn pixel_aligned_sprites_paint_the_entire_cell() {
+    for (w, h) in [(2, 2), (8, 8), (32, 2), (16, 16)] {
+        let mut src = Pixmap::new(w, h).expect("source");
+        src.fill(Color::WHITE);
+        let mut dst = Pixmap::new(w, h).expect("frame");
+        let grid = SpriteCell::slice_grid(&src, w, h, 1, 1);
+        for cell in [&SpriteCell::from_pixmap(&src), &grid[0]] {
+            dst.fill(Color::BLACK);
+            cell.stamp(
+                &mut dst,
+                [w as f32 / 2.0, h as f32 / 2.0],
+                1.0,
+                0.0,
+                Rect::new(0, 0, w as i32, h as i32),
+            );
+            assert_eq!(diff_pixels(&dst, &src), 0, "{w}x{h}");
+        }
+    }
+}
+
+#[test]
+fn magnified_grid_cell_paints_all_four_edges_without_bleeding() {
+    let mut sheet = Pixmap::new(32, 16).expect("sheet");
+    sheet.fill(Color::WHITE);
+    let cells = SpriteCell::slice_grid(&sheet, 16, 16, 2, 2);
+    let mut dst = Pixmap::new(130, 130).expect("frame");
+    dst.fill(Color::BLACK);
+    cells[1].stamp(&mut dst, [65.0, 65.0], 8.0, 0.0, Rect::new(0, 0, 130, 130));
+    for y in 0..130 {
+        for x in 0..130 {
+            let inside = (1..129).contains(&x) && (1..129).contains(&y);
+            assert_eq!(
+                dst.pixel(x, y).expect("pixel").red(),
+                if inside { 255 } else { 0 },
+                "{x},{y}"
+            );
+        }
+    }
+}
+
+#[test]
+fn sprite_footprint_includes_left_and_top_but_excludes_right_and_bottom() {
+    let mut src = Pixmap::new(2, 2).expect("source");
+    src.fill(Color::WHITE);
+    let cell = SpriteCell::from_pixmap(&src);
+    let clip = Rect::new(0, 0, 13, 13);
+    for scale in [1.0, 3.0, 5.0, 6.0] {
+        // Both edges land exactly on pixel centres even when 1/scale is inexact.
+        let center = [scale + 0.5; 2];
+        let mut dst = Pixmap::new(13, 13).expect("frame");
+        dst.fill(Color::BLACK);
+        let mut want = dst.clone();
+        cell.stamp(&mut dst, center, scale, 0.0, clip);
+        scalar_stamp(&src, &mut want, center, scale, 0.0, clip);
+        assert_eq!(dst, want, "scale={scale}");
+    }
+}
+
+#[test]
+fn clipped_sprite_tiles_keep_the_same_bilinear_weights_as_a_full_redraw() {
+    let src = Rng(0xd14c_27a9).picture(16, 16);
+    let cell = SpriteCell::from_pixmap(&src);
+    for (scale, angle) in [(3.0, 0.0), (7.0, 0.0), (3.5, 0.0), (2.7, 0.73)] {
+        let mut full = Pixmap::new(160, 160).expect("frame");
+        full.fill(Color::BLACK);
+        let mut tiled = full.clone();
+        let center = [80.0, 80.0];
+        cell.stamp(&mut full, center, scale, angle, Rect::new(0, 0, 160, 160));
+        for x in (0..160).step_by(10) {
+            cell.stamp(
+                &mut tiled,
+                center,
+                scale,
+                angle,
+                Rect::new(x, 0, x + 10, 160),
+            );
+        }
+        assert_eq!(diff_pixels(&full, &tiled), 0, "{scale} at {angle}");
+    }
+}
+
+#[test]
+fn wide_cell_clips_to_the_last_texels_without_fixed_point_overflow() {
+    let mut src = Pixmap::new(32768, 2).expect("source");
+    src.fill(Color::WHITE);
+    let mut dst = Pixmap::new(4, 2).expect("frame");
+    dst.fill(Color::BLACK);
+    let mut want = dst.clone();
+    let clip = Rect::new(1, 0, 4, 2);
+    SpriteCell::from_pixmap(&src).stamp(&mut dst, [-16381.0, 1.0], 1.0, 0.0, clip);
+    scalar_stamp(&src, &mut want, [-16381.0, 1.0], 1.0, 0.0, clip);
+    assert_eq!(dst, want);
+}
+
+#[test]
+fn sliced_and_direct_cells_agree_on_antialiased_discs() {
     let mut rng = Rng(0x5a5a_1234);
     let mut sheet = Pixmap::new(128, 64).expect("sheet");
     // Paint two 64x64 cells with opaque cores + AA rims.

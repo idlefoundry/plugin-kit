@@ -223,7 +223,8 @@ pub fn gear_path(x: f64, y: f64, r: f64) -> String {
 }
 
 /// A cap `k` times as wide as it is tall, made from the square one: its left and right
-/// halves, the middle column drawn out between them.
+/// halves, the middle column drawn out between them. When shrinking, keep the
+/// left half first and take any remaining columns from the right edge.
 pub fn widened(p: &Pixmap, k: f64) -> Pixmap {
     let (w, h) = (p.width() as usize, p.height() as usize);
     let nw = (w as f64 * k).round() as usize;
@@ -232,17 +233,12 @@ pub fn widened(p: &Pixmap, k: f64) -> Pixmap {
     let src_rows = p.data().as_chunks::<4>().0.chunks_exact(w);
     let dst_rows = out.data_mut().as_chunks_mut::<4>().0.chunks_exact_mut(nw);
     let left_len = half.min(nw);
-    let right_start = nw.saturating_sub(half);
+    let right_start = nw.saturating_sub(half).max(left_len);
     for (src, dst) in src_rows.zip(dst_rows) {
         dst[..left_len].copy_from_slice(&src[..left_len]);
-        if right_start > left_len {
-            dst[left_len..right_start].fill(src[half]);
-        }
-        if nw > right_start {
-            let src_right = right_start.saturating_sub(nw.saturating_sub(w));
-            let count = nw - right_start;
-            dst[right_start..nw].copy_from_slice(&src[src_right..src_right + count]);
-        }
+        dst[left_len..right_start].fill(src[half]);
+        let right_len = nw - right_start;
+        dst[right_start..].copy_from_slice(&src[w - right_len..]);
     }
     out
 }
@@ -1018,6 +1014,26 @@ mod gear_tests {
                     5
                 };
                 assert_eq!(out.pixel(x, y), src.pixel(sx, y), "({x},{y})");
+            }
+        }
+    }
+
+    #[test]
+    fn narrowed_caps_keep_the_left_half_then_take_the_remaining_columns_from_the_right() {
+        let mut src = Pixmap::new(10, 2).expect("source");
+        for (i, p) in src.data_mut().chunks_exact_mut(4).enumerate() {
+            p.copy_from_slice(&[i as u8, 0, 0, 255]);
+        }
+        for (k, columns) in [
+            (0.8, &[0, 1, 2, 3, 4, 7, 8, 9][..]),
+            (0.4, &[0, 1, 2, 3][..]),
+        ] {
+            let out = widened(&src, k);
+            assert_eq!(out.width() as usize, columns.len());
+            for y in 0..2 {
+                for (x, &sx) in columns.iter().enumerate() {
+                    assert_eq!(out.pixel(x as u32, y), src.pixel(sx, y));
+                }
             }
         }
     }

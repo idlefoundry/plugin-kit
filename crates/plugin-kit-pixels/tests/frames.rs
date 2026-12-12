@@ -455,3 +455,48 @@ fn conversion_preserves_clipped_damage_for_both_merge_policies() {
         assert_eq!(window, reference);
     }
 }
+
+#[test]
+fn dense_over_matches_rounded_division_across_runs_of_alpha() {
+    // Long rows and odd offsets move pixels between the aligned head, whole
+    // transparent, opaque or mixed blocks and the tail. Runs of one alpha, of
+    // lengths around a block, carry stray RGB under zero alpha.
+    let (w, h) = (301, 5);
+    let mut source = Random(91).picture(w, h);
+    let mut run = (0, 0u8);
+    for (i, p) in source.data_mut().chunks_exact_mut(4).enumerate() {
+        if run.0 == 0 {
+            run = (1 + (i * 7) % 37, [0, 255, 0, 255, 128, 1, 254][i % 7]);
+        }
+        run.0 -= 1;
+        p[3] = run.1;
+    }
+    for at in [(0, 0), (3, 1), (-5, 0), (17, -2)] {
+        let mut target = Random(92).picture(w + 20, h + 3);
+        let mut expected = target.clone();
+        let clip = bounds(&target);
+        over(&mut target, &source, at, clip);
+        for y in 0..h as i32 {
+            for x in 0..w as i32 {
+                let (tx, ty) = (x + at.0, y + at.1);
+                if tx < 0 || ty < 0 || tx >= w as i32 + 20 || ty >= h as i32 + 3 {
+                    continue;
+                }
+                let s = &source.data()[(y as usize * w as usize + x as usize) * 4..][..4];
+                let i = (ty as usize * (w as usize + 20) + tx as usize) * 4;
+                let d = &mut expected.data_mut()[i..i + 4];
+                match s[3] {
+                    0 => {}
+                    255 => d.copy_from_slice(s),
+                    a => {
+                        for c in 0..4 {
+                            let keep = u32::from(255 - a);
+                            d[c] = (u32::from(s[c]) + (u32::from(d[c]) * keep + 127) / 255) as u8;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(target, expected, "offset {at:?}");
+    }
+}

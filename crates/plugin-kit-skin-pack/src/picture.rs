@@ -16,14 +16,21 @@ pub fn check(path: &str, bytes: &[u8], limits: &Limits, report: &mut Report) -> 
 }
 
 /// Decodes a PNG within `limits`, discarding its pixels: its size.
+///
+/// Streams row-by-row instead of allocating a full RGBA framebuffer (saving up to 64 MiB
+/// on 4K pictures) while still decoding and verifying every scanline and trailing chunk.
 pub fn decode(bytes: &[u8], limits: &Limits) -> Result<(u32, u32), String> {
     let mut reader = read(bytes, limits)?;
-    let mut buf = vec![0; reader.output_buffer_size()];
+    let size = (reader.info().width, reader.info().height);
+    while reader
+        .next_interlaced_row()
+        .map_err(|e| format!("its pixels cannot be read: {e}"))?
+        .is_some()
+    {}
     reader
-        .next_frame(&mut buf)
+        .finish()
         .map_err(|e| format!("its pixels cannot be read: {e}"))?;
-    let info = reader.info();
-    Ok((info.width, info.height))
+    Ok(size)
 }
 
 /// A PNG's size, from its header, within `limits` (nothing decoded).
@@ -108,5 +115,21 @@ mod tests {
         png[16..20].copy_from_slice(&60_000u32.to_be_bytes());
         png[20..24].copy_from_slice(&60_000u32.to_be_bytes());
         assert!(decode(&png, &Limits::default()).is_err());
+    }
+
+    #[test]
+    fn interlaced_png_is_validated_whole_and_rejected_when_truncated() {
+        // A 37×29 grayscale checkerboard, filter 0 on each row of all seven Adam7 passes.
+        let out: &[u8] = &[
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 37, 0, 0, 0, 29,
+            8, 0, 0, 0, 1, 127, 219, 202, 137, 0, 0, 0, 25, 73, 68, 65, 84, 120, 218, 99, 96, 24,
+            5, 100, 129, 255, 24, 96, 84, 8, 33, 52, 10, 71, 33, 42, 4, 0, 41, 74, 22, 7, 124, 113,
+            164, 212, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+        ];
+        let limits = Limits::default();
+        assert!(read(out, &limits).expect("header").info().interlaced);
+        assert_eq!(decode(out, &limits), Ok((37, 29)));
+        assert!(decode(&out[..56], &limits).is_err()); // cut inside IDAT
+        assert!(decode(&out[..out.len() - 4], &limits).is_err());
     }
 }

@@ -237,4 +237,17 @@ mod flush_to_zero_tests {
             "the thread's own mode afterwards"
         );
     }
+
+    #[test]
+    fn detached_render_can_allocate_and_restores_mode_on_unwind() {
+        let before = half_the_least_normal();
+        let samples = super::with_flush_to_zero(|| vec![half_the_least_normal(); 128]);
+        assert_eq!(samples.len(), 128);
+        assert_eq!(half_the_least_normal(), before);
+        let result = std::panic::catch_unwind(|| {
+            super::with_flush_to_zero(|| panic!("render cancelled"));
+        });
+        assert!(result.is_err());
+        assert_eq!(half_the_least_normal(), before);
+    }
 }

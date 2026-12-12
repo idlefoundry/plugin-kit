@@ -1,0 +1,17 @@
+[package]
+name = "plugin-kit-standalone-ui"
+description = "Device picker, settings drafts and error dialogs for standalone audio applications"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+plugin-kit-standalone = { path = "../plugin-kit-standalone" }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -15,6 +15,9 @@ move onto it one at a time; until one has, it keeps its own copies.
 | Path | What |
 |---|---|
 | `crates/plugin-kit-analysis` | Measurements of rendered audio for the labs and the tests: loudness (ITU-R BS.1770-4), sample and true peak, a spectrum summary, onsets, a pitch track, A/B comparison of renders |
+| `crates/plugin-kit-analysis/src/matching.rs` | Level-matched spectral comparisons, labelled spectrograms and checks on named regions of a recording |
+| `crates/plugin-kit-test` | Test-only allocation accounting, in-process CLAP hosting, audio boundary sweeps and partial redraw checks |
+| `crates/plugin-kit-standalone-ui` | Audio and MIDI menu choices, asynchronous settings drafts, alerts and error dialog text for standalone editors |
 | `crates/plugin-kit-spice` | ngspice 47 as the offline circuit reference: runs netlists in batch mode, reads their rawfiles, fails on anything ngspice reports as an error; on Linux, macOS and Windows; at most four runs on a machine at once, at the lowest priority |
 | `crates/plugin-kit-rt` | Real-time threads: promotion to the audio threads' scheduling (macOS time constraint, Linux `SCHED_FIFO`, Windows MMCSS), CPU pinning, a watchdog that demotes a starving thread, a backoff for waits |
 | `crates/plugin-kit-pool` | The voices' worker threads: an instance's pool held only while it has voices to share, started and stopped by a helper thread of its own and never on the audio thread; one budget of workers for every process of the user's (seat files), shared evenly by the instances holding them; every voice played whole by one thread, so the samples are the same with any number of workers (K-POOL) |

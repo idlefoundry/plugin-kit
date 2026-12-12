@@ -1,0 +1,18 @@
+[package]
+name = "plugin-kit-test"
+description = "Test helpers for audio processing, CLAP hosting and partial redraws"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+clap-sys = { git = "https://github.com/micahrj/clap-sys.git", rev = "25d7f53fdb6363ad63fbd80049cb7a42a97ac156" }
+libloading = "0.8"
+
+[dev-dependencies]
+nih_plug = { path = "../../third_party/nih-plug", default-features = false }
+
+[lints]
+workspace = true

@@ -1,0 +1,194 @@
+//! Counting-allocator proof that every hot pixel, compositor, damage, rasterizer,
+//! sprite-stamping, and coverage path performs ZERO heap allocations and ZERO frees
+//! per frame, paired with a verified negative control.
+
+#![allow(unsafe_code)]
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use plugin_kit_pixels::{
+    CompactLayer, Coverage, Damage, Rect, Sparse, SpriteCell, convert, convert_region_scaled_into,
+    convert_scaled_into, copy, over, raster,
+    tiny_skia::{Color, Pixmap},
+};
+
+struct CountingAlloc;
+
+static ALLOCS: AtomicUsize = AtomicUsize::new(0);
+static DEALLOCS: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    static ARMED: Cell<bool> = const { Cell::new(false) };
+}
+
+// SAFETY: forwards directly to the system allocator; only counts while this thread is armed.
+unsafe impl GlobalAlloc for CountingAlloc {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if ARMED.try_with(Cell::get).unwrap_or(false) {
+            ALLOCS.fetch_add(1, Ordering::SeqCst);
+        }
+        // SAFETY: caller's layout contract passed through unchanged.
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        if ARMED.try_with(Cell::get).unwrap_or(false) {
+            DEALLOCS.fetch_add(1, Ordering::SeqCst);
+        }
+        // SAFETY: pointer previously returned by `System.alloc` with the same layout.
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+#[global_allocator]
+static GLOBAL: CountingAlloc = CountingAlloc;
+
+fn count_allocs(f: impl FnOnce()) -> (usize, usize) {
+    ALLOCS.store(0, Ordering::SeqCst);
+    DEALLOCS.store(0, Ordering::SeqCst);
+    ARMED.with(|a| a.set(true));
+    f();
+    ARMED.with(|a| a.set(false));
+    (
+        ALLOCS.load(Ordering::SeqCst),
+        DEALLOCS.load(Ordering::SeqCst),
+    )
+}
+
+#[test]
+fn all_hot_frame_paths_perform_zero_heap_allocations_with_verified_negative_control() {
+    // 1. Verified negative control: confirm the counting allocator observes real allocations.
+    let (neg_allocs, neg_deallocs) = count_allocs(|| {
+        let v = std::hint::black_box(vec![42u8; 256]);
+        drop(v);
+    });
+    assert!(
+        neg_allocs >= 1 && neg_deallocs >= 1,
+        "negative control failed: allocs={neg_allocs}, deallocs={neg_deallocs}"
+    );
+
+    // 2. Setup buffers once (outside frame loop).
+    let mut frame = Pixmap::new(3840, 256).expect("4k band");
+    frame.fill(Color::from_rgba8(24, 28, 34, 255));
+    let bg = frame.clone();
+    let mut sprite_px = Pixmap::new(160, 160).expect("sprite");
+    raster::fill_circle(
+        &mut sprite_px,
+        80.0,
+        80.0,
+        52.0,
+        Color::from_rgba8(220, 160, 80, 210),
+    );
+
+    let sparse = Sparse::from_pixmap(&sprite_px);
+    let cell = SpriteCell::from_pixmap(&sprite_px);
+    let compact = CompactLayer::new(&sprite_px);
+
+    let mut window_1to1 = vec![0u32; 3840 * 256];
+    let mut window_scaled = vec![0u32; 1920 * 128];
+    let mut dmg = Damage::new();
+    dmg.reserve(16);
+    dmg.add(Rect::new(40, 20, 320, 210));
+    dmg.add(Rect::new(1000, 10, 2800, 200)); // crosses 512px horizontal tiles
+    let mut dmg_scratch = Damage::new();
+    dmg_scratch.reserve(16);
+    let mut out_rects: Vec<Rect> = Vec::with_capacity(16);
+    let elems = [
+        Rect::new(40, 20, 320, 210),
+        Rect::new(300, 180, 420, 240),
+        Rect::new(3400, 10, 3600, 100),
+    ];
+
+    let mut cov = Coverage::new(256, 128).expect("cov");
+    cov.reserve_scratch();
+    for (i, v) in cov.data_mut().iter_mut().enumerate() {
+        *v = if i % 97 == 0 { 0.8 } else { 0.0 };
+    }
+
+    let full = Rect::new(0, 0, 3840, 256);
+
+    // 3. Measure every hot frame operation — MUST be strictly (0, 0)!
+    let (a, d) = count_allocs(|| {
+        copy(&mut frame, &bg, (0, 0), full);
+        over(&mut frame, &sprite_px, (120, 40), full);
+        sparse.over(&mut frame, (360, 40), full);
+        cell.stamp(&mut frame, [680.0, 128.0], 1.0, 0.0, full);
+        cell.stamp(&mut frame, [920.0, 128.0], 0.9, 0.65, full);
+        compact.over(&mut frame, (1120, 40), full);
+        compact.over_damage(&mut frame, (1320, 40), &dmg);
+
+        // Stack AA rasterizer (narrow + full 4K width!).
+        raster::fill_rect_clipped(
+            &mut frame,
+            20.0,
+            20.0,
+            120.0,
+            40.0,
+            Color::from_rgba8(200, 80, 40, 180),
+            full,
+        );
+        raster::fill_rrect_clipped(
+            &mut frame,
+            10.0,
+            10.0,
+            3820.0,
+            48.0,
+            12.0,
+            Color::from_rgba8(60, 180, 220, 160),
+            full,
+        );
+        raster::fill_poly_clipped(
+            &mut frame,
+            &[[100.0, 30.0], [220.0, 60.0], [180.0, 190.0], [70.0, 140.0]],
+            Color::from_rgba8(255, 200, 90, 255),
+            full,
+        );
+        raster::stroke_round_line_clipped(
+            &mut frame,
+            [300.0, 30.0],
+            [720.0, 210.0],
+            8.0,
+            Color::from_rgba8(255, 110, 40, 220),
+            full,
+        );
+        raster::fill_circle_clipped(
+            &mut frame,
+            1500.0,
+            128.0,
+            48.0,
+            Color::from_rgba8(90, 240, 180, 200),
+            full,
+        );
+
+        // Zero-alloc damage operations.
+        dmg.clip_into(Rect::new(0, 0, 2000, 256), &mut dmg_scratch);
+        Damage::for_buffer_into(full, Some(&dmg), 1, true, &mut dmg_scratch);
+        dmg_scratch.propagate(&elems, full);
+
+        // Zero-alloc coverage blur + tint.
+        cov.blur(3.0).expect("blur");
+        cov.tint_clipped(&mut frame, [90, 240, 180], 0.8, (200, 50), full);
+
+        // Zero-alloc 1:1 & scaled 4K window conversions.
+        convert(&frame, &mut window_1to1, &dmg).expect("convert");
+        convert_scaled_into(&frame, &mut window_scaled, 1920, 128, &dmg, &mut out_rects)
+            .expect("convert_scaled_into");
+        convert_region_scaled_into(
+            &frame,
+            Rect::new(0, 0, 3840, 200),
+            &mut window_scaled,
+            1920,
+            128,
+            &dmg,
+            &mut out_rects,
+        )
+        .expect("convert_region_scaled_into");
+    });
+
+    assert_eq!(
+        (a, d),
+        (0, 0),
+        "hot frame paths must perform 0 allocs and 0 deallocs (got allocs={a}, deallocs={d})"
+    );
+}

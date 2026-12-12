@@ -50,8 +50,12 @@ pub fn rounded_rect(x: f64, y: f64, w: f64, h: f64, r: f64) -> Option<resvg::tin
 /// `src` resized to `w` by `h`: halved in steps while it is more than twice as large (each
 /// step the mean of four pixels, so a large picture does not alias), then drawn to size.
 pub fn resample(src: &Pixmap, w: u32, h: u32) -> Pixmap {
-    let mut cur = src.clone();
-    while cur.width() >= 2 * w && cur.height() >= 2 * h && cur.width() > 1 && cur.height() > 1 {
+    let mut owned: Option<Pixmap> = None;
+    loop {
+        let cur = owned.as_ref().unwrap_or(src);
+        if !(cur.width() >= 2 * w && cur.height() >= 2 * h && cur.width() > 1 && cur.height() > 1) {
+            break;
+        }
         let (hw, hh) = (cur.width().div_ceil(2), cur.height().div_ceil(2));
         let mut half = Pixmap::new(hw, hh).expect("a picture of at least a pixel");
         half.draw_pixmap(
@@ -68,8 +72,9 @@ pub fn resample(src: &Pixmap, w: u32, h: u32) -> Pixmap {
             ),
             None,
         );
-        cur = half;
+        owned = Some(half);
     }
+    let cur = owned.as_ref().unwrap_or(src);
     let mut out = Pixmap::new(w, h).expect("a picture of at least a pixel");
     out.draw_pixmap(
         0,
@@ -171,16 +176,17 @@ pub fn glass(
 
 /// A five-pointed star's path at (`x`, `y`), `r` its points' radius.
 pub fn star_path(x: f64, y: f64, r: f64) -> String {
-    let mut d = String::new();
+    let mut d = String::with_capacity(160);
     for i in 0..10 {
         let a = std::f64::consts::PI * f64::from(i) / 5.0 - std::f64::consts::FRAC_PI_2;
         let rr = if i % 2 == 0 { r } else { r * 0.42 };
-        d.push_str(&format!(
+        let _ = write!(
+            d,
             "{}{} {} ",
             if i == 0 { "M" } else { "L" },
             N(x + rr * a.cos()),
             N(y + rr * a.sin())
-        ));
+        );
     }
     d.push('Z');
     d
@@ -188,51 +194,54 @@ pub fn star_path(x: f64, y: f64, r: f64) -> String {
 
 /// A gear of eight teeth about (`x`, `y`), `r` to its teeth's tips, its hub open: the
 /// settings key's mark (typefaces have none). Each tooth is narrower at its tip than at its
-/// root. The CA-74's (its R-SETTINGS); the CA-72's (its R-SKIN) differs from it by a hair.
+/// root.
 pub fn gear_path(x: f64, y: f64, r: f64) -> String {
     let (root, hub) = (r * 0.7, r * 0.34);
-    let mut d = String::new();
+    let mut d = String::with_capacity(512);
     for k in 0..8 {
         let a = std::f64::consts::TAU * f64::from(k) / 8.0;
         for (da, rr) in [(-0.21, root), (-0.12, r), (0.12, r), (0.21, root)] {
-            d.push_str(&format!(
+            let _ = write!(
+                d,
                 "{}{} {} ",
                 if d.is_empty() { "M" } else { "L" },
                 N(x + rr * (a + da).cos()),
                 N(y + rr * (a + da).sin())
-            ));
+            );
         }
     }
-    d.push_str(&format!(
+    let _ = write!(
+        d,
         "Z M {} {} a {h} {h} 0 1 0 {} 0 a {h} {h} 0 1 0 {} 0 Z",
         N(x - hub),
         N(y),
         N(2.0 * hub),
         N(-2.0 * hub),
         h = N(hub)
-    ));
+    );
     d
 }
 
 /// A cap `k` times as wide as it is tall, made from the square one: its left and right
 /// halves, the middle column drawn out between them.
 pub fn widened(p: &Pixmap, k: f64) -> Pixmap {
-    let (w, h) = (p.width(), p.height());
-    let nw = (f64::from(w) * k).round() as u32;
-    let mut out = Pixmap::new(nw, h).expect("a cap");
+    let (w, h) = (p.width() as usize, p.height() as usize);
+    let nw = (w as f64 * k).round() as usize;
+    let mut out = Pixmap::new(nw as u32, h as u32).expect("a cap");
     let half = w / 2;
-    for y in 0..h {
-        for x in 0..nw {
-            let sx = if x < half {
-                x
-            } else if x >= nw - half {
-                x - (nw - w)
-            } else {
-                half
-            };
-            let i = ((y * w + sx) * 4) as usize;
-            let o = ((y * nw + x) * 4) as usize;
-            out.data_mut()[o..o + 4].copy_from_slice(&p.data()[i..i + 4]);
+    let src_rows = p.data().as_chunks::<4>().0.chunks_exact(w);
+    let dst_rows = out.data_mut().as_chunks_mut::<4>().0.chunks_exact_mut(nw);
+    let left_len = half.min(nw);
+    let right_start = nw.saturating_sub(half);
+    for (src, dst) in src_rows.zip(dst_rows) {
+        dst[..left_len].copy_from_slice(&src[..left_len]);
+        if right_start > left_len {
+            dst[left_len..right_start].fill(src[half]);
+        }
+        if nw > right_start {
+            let src_right = right_start.saturating_sub(nw.saturating_sub(w));
+            let count = nw - right_start;
+            dst[right_start..nw].copy_from_slice(&src[src_right..src_right + count]);
         }
     }
     out
@@ -286,6 +295,7 @@ pub fn discs(
     for d in at {
         let &(x, y, rad) = d;
         let (x0, y0, x1, y1) = bounds(d);
+        let max_r2 = (rad + 0.5) * (rad + 0.5);
         let edge = |px: i32, py: i32| {
             let (dx, dy) = (px as f32 + 0.5 - x, py as f32 + 0.5 - y);
             (rad - (dx * dx + dy * dy).sqrt() + 0.5).clamp(0.0, 1.0)
@@ -305,29 +315,42 @@ pub fn discs(
         } else {
             1.0
         };
+        let scale_c = k * 255.0;
         for py in y0..y1 {
-            for px in x0..x1 {
-                let c = (edge(px, py) * k * 255.0).round() as u8;
-                let i = (py * w + px) as usize;
-                cover[i] = cover[i].max(c);
+            let dy = py as f32 + 0.5 - y;
+            let dy2 = dy * dy;
+            if dy2 >= max_r2 {
+                continue;
+            }
+            let row = (py * w) as usize;
+            let span_cov = &mut cover[row + x0 as usize..row + x1 as usize];
+            for (idx, dst) in span_cov.iter_mut().enumerate() {
+                let dx = (x0 + idx as i32) as f32 + 0.5 - x;
+                let c =
+                    ((rad - (dx * dx + dy2).sqrt() + 0.5).clamp(0.0, 1.0) * scale_c).round() as u8;
+                *dst = (*dst).max(c);
             }
         }
     }
-    let data = frame.data_mut();
+    let pixels = frame.data_mut().as_chunks_mut::<4>().0;
+    let (rf, gf, bf) = (f32::from(r), f32::from(g), f32::from(b));
+    let alpha_step = alpha / 255.0;
     for d in at {
         let (x0, y0, x1, y1) = bounds(d);
         for py in y0..y1 {
-            for px in x0..x1 {
-                let i = (py * w + px) as usize;
-                let c = std::mem::take(&mut cover[i]);
+            let start = (py * w + x0) as usize;
+            let end = (py * w + x1) as usize;
+            for (cov, p) in cover[start..end].iter_mut().zip(&mut pixels[start..end]) {
+                let c = std::mem::take(cov);
                 if c == 0 {
                     continue;
                 }
-                let a = alpha * f32::from(c) / 255.0;
-                let p = &mut data[4 * i..4 * i + 4];
-                for (j, v) in [r, g, b, 255].into_iter().enumerate() {
-                    p[j] = (f32::from(v) * a + f32::from(p[j]) * (1.0 - a)).round() as u8;
-                }
+                let a = f32::from(c) * alpha_step;
+                let keep = 1.0 - a;
+                p[0] = (rf * a + f32::from(p[0]) * keep).round() as u8;
+                p[1] = (gf * a + f32::from(p[1]) * keep).round() as u8;
+                p[2] = (bf * a + f32::from(p[2]) * keep).round() as u8;
+                p[3] = (255.0 * a + f32::from(p[3]) * keep).round() as u8;
             }
         }
     }
@@ -438,20 +461,25 @@ impl Glow {
         if x0 >= x1 || y0 >= y1 {
             return;
         }
-        let linear = &tables().linear;
+        let tables = tables();
+        let linear = &tables.linear;
+        let levels = &tables.levels;
+        let max_level = levels.len() - 1;
         let unit = 1.0 / f32::from(u16::MAX);
-        let to = frame.data_mut();
+        let to = frame.data_mut().as_chunks_mut::<4>().0;
         for y in y0..y1 {
-            let row = (4 * (y * fw + x0)) as usize..(4 * (y * fw + x1)) as usize;
+            let row = (y * fw + x0) as usize..(y * fw + x1) as usize;
             let from = ((y - self.top) * lw + x0 - self.left) as usize;
             let from = &self.light[from..from + (x1 - x0) as usize];
-            for (px, l) in to[row].chunks_exact_mut(4).zip(from) {
+            for (px, l) in to[row].iter_mut().zip(from) {
                 if *l == [0; 3] {
                     continue;
                 }
                 for c in 0..3 {
                     let (b, li) = (linear[usize::from(px[c])], f32::from(l[c]) * unit);
-                    px[c] = encoded(b * (1.0 + LIT * li) + HAZE * li);
+                    let v = b * (1.0 + LIT * li) + HAZE * li;
+                    let idx = (v.max(0.0).sqrt() * STEPS + 0.5) as usize;
+                    px[c] = levels[idx.min(max_level)];
                 }
             }
         }
@@ -484,9 +512,25 @@ fn blurred(from: &[f32], to: &mut [f32], len: usize, count: usize, sigma: f32) {
         kernel.iter_mut().for_each(|k| *k /= sum);
         for line in 0..count {
             let src = &from[line * len..(line + 1) * len];
-            for (k, o) in out.iter_mut().enumerate() {
-                let (lo, hi) = (k.saturating_sub(r), (k + r).min(len - 1));
-                *o = (lo..=hi).map(|t| src[t] * kernel[t + r - k]).sum();
+            if len > 2 * r {
+                for (k, o) in out[..r].iter_mut().enumerate() {
+                    let hi = (k + r).min(len - 1);
+                    *o = (0..=hi).map(|t| src[t] * kernel[t + r - k]).sum();
+                }
+                for (k, o) in out[r..len - r].iter_mut().enumerate() {
+                    let win = &src[k..=k + 2 * r];
+                    *o = win.iter().zip(&kernel).map(|(&s, &kv)| s * kv).sum();
+                }
+                for (idx, o) in out[len - r..].iter_mut().enumerate() {
+                    let k = idx + (len - r);
+                    let lo = k.saturating_sub(r);
+                    *o = (lo..len).map(|t| src[t] * kernel[t + r - k]).sum();
+                }
+            } else {
+                for (k, o) in out.iter_mut().enumerate() {
+                    let (lo, hi) = (k.saturating_sub(r), (k + r).min(len - 1));
+                    *o = (lo..=hi).map(|t| src[t] * kernel[t + r - k]).sum();
+                }
             }
             turned(to, line, &out);
         }
@@ -510,16 +554,32 @@ fn blurred(from: &[f32], to: &mut [f32], len: usize, count: usize, sigma: f32) {
             let r = (if pass < lowers { lower } else { lower + 2 }) / 2;
             let k = 1.0 / (2 * r + 1) as f32;
             let mut sum: f32 = a[..r.min(len)].iter().sum();
-            for (i, o) in out.iter_mut().enumerate() {
-                if i + r < len {
+            if len > 2 * r {
+                for i in 0..r {
                     sum += a[i + r];
+                    out[i] = sum * k;
                 }
-                *o = sum * k;
-                if i >= r {
+                for i in r..len - r {
+                    sum += a[i + r];
+                    out[i] = sum * k;
                     sum -= a[i - r];
                 }
+                for i in len - r..len {
+                    out[i] = sum * k;
+                    sum -= a[i - r];
+                }
+            } else {
+                for (i, o) in out.iter_mut().enumerate() {
+                    if i + r < len {
+                        sum += a[i + r];
+                    }
+                    *o = sum * k;
+                    if i >= r {
+                        sum -= a[i - r];
+                    }
+                }
             }
-            a.copy_from_slice(&out);
+            std::mem::swap(&mut a, &mut out);
         }
         turned(to, line, &a);
     }
@@ -929,5 +989,54 @@ mod gear_tests {
                 "a gap after {k}"
             );
         }
+    }
+
+    #[test]
+    fn widened_stretches_middle_column_and_preserves_edges() {
+        let mut src = Pixmap::new(10, 6).expect("src");
+        for y in 0..6u32 {
+            for x in 0..10u32 {
+                let i = ((y * 10 + x) * 4) as usize;
+                src.data_mut()[i..i + 4].copy_from_slice(&[x as u8 * 20, y as u8 * 30, 100, 255]);
+            }
+        }
+        let out = widened(&src, 2.0);
+        assert_eq!((out.width(), out.height()), (20, 6));
+        for y in 0..6u32 {
+            for x in 0..20u32 {
+                let sx = if x < 5 {
+                    x
+                } else if x >= 15 {
+                    x - 10
+                } else {
+                    5
+                };
+                assert_eq!(out.pixel(x, y), src.pixel(sx, y), "({x},{y})");
+            }
+        }
+    }
+
+    #[test]
+    fn discs_and_glow_preserve_invariants_and_star_path_closes() {
+        let mut frame = Pixmap::new(128, 128).expect("frame");
+        frame.fill(resvg::tiny_skia::Color::from_rgba8(30, 30, 30, 255));
+        let mut cover = vec![0u8; 128 * 128];
+        discs(
+            &mut frame,
+            &mut cover,
+            &[(40.0, 40.0, 5.0), (43.0, 40.0, 5.0), (80.0, 80.0, 1.2)],
+            (255, 100, 50),
+            0.8,
+        );
+        assert!(cover.iter().all(|&c| c == 0), "cover buffer left clean");
+        assert!(frame.pixel(40, 40).expect("dot").red() > 150);
+
+        let glow = Glow::new(1.0, (64.0, 64.0), (24.0, 24.0), RED_LIGHT).expect("glow");
+        let before = frame.clone();
+        glow.light(&mut frame);
+        assert_ne!(frame.data(), before.data());
+
+        let star = star_path(50.0, 50.0, 20.0);
+        assert!(star.starts_with('M') && star.ends_with('Z'));
     }
 }

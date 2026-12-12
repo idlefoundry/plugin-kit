@@ -7,6 +7,13 @@ GPL-3.0). The manifest's `[workspace]` and `[profile]` tables are removed, and t
 upstream's own compiler warnings are allowed. The examples, the GUI adapters and the other
 plug-ins are left out.
 
+**Detached offline rendering (change 23).** Use `util::with_flush_to_zero`
+to render without a host. The wrapper consumes the result inside the guard
+with `black_box`. In optimized builds the last division could otherwise run
+after the caller's mode had been restored. The regression
+`detached_render_can_allocate_and_restores_mode_on_unwind` exercises output
+allocation and the guard's cleanup on early exit through a panic.
+
 The commit is the project's latest. It fails four of clap-validator 0.4.1's tests, and so
 do its own example plug-ins (`sine`, `gain`). These two changes, both in
 `src/wrapper/clap/wrapper.rs`, fix them:

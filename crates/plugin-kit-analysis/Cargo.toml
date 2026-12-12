@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 libm.workspace = true
+png = "0.17"
 serde.workspace = true
 
 [lints]

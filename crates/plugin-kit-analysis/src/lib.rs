@@ -7,13 +7,15 @@
 //! - a spectrum summary ([`spectrum`]),
 //! - onsets ([`onsets`]),
 //! - a pitch track ([`pitch`]),
-//! - A/B comparison of two renders ([`compare`]).
+//! - A/B comparison of two renders ([`compare`]),
+//! - time-resolved spectral and region matching ([`matching`]).
 //!
-//! Transcendental functions come from `libm`, so results are the same on every platform.
+//! [`analyze`] uses `libm` for reproducible results across platforms.
 
 pub mod compare;
 pub mod fft;
 pub mod loudness;
+pub mod matching;
 pub mod onsets;
 pub mod peak;
 pub mod pitch;

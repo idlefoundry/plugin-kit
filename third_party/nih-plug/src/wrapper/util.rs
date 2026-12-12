@@ -219,7 +219,9 @@ pub fn process_wrapper<T, F: FnOnce() -> T>(f: F) -> T {
 /// `assert_no_alloc`.
 pub fn with_flush_to_zero<T>(f: impl FnOnce() -> T) -> T {
     let _ftz_guard = ScopedFtz::enable();
-    f()
+    // Consume the result before the guard restores the caller's mode. Otherwise
+    // an optimized build can sink a final floating-point operation past Drop.
+    std::hint::black_box(f())
 }
 
 /// Enable the CPU's Flush To Zero flag while this object is in scope. If the flag was not already

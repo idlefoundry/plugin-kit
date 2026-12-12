@@ -367,3 +367,91 @@ fn sparse_uses_the_released_pipeline_division() {
     Sparse::new(source).over(&mut target, (0, 0), Rect::new(0, 0, 1, 1));
     assert_eq!(target.data(), &[65, 66, 64, 255]);
 }
+
+#[test]
+fn dense_over_matches_rounded_division_for_every_alpha_and_channel_pair() {
+    let mut source = Pixmap::new(256, 256).expect("source");
+    let mut target = source.clone();
+    let clip = bounds(&source);
+    // Rotate alpha across the row so both endpoints also occur inside mixed
+    // rows. Every (source, destination) pair sees each alpha exactly once.
+    for offset in 0..=255u8 {
+        // Sweep even the raw byte combinations outside premultiplied RGBA.
+        // In particular, zero alpha ignores RGB, including nonzero bytes.
+        for (i, (s, d)) in source
+            .data_mut()
+            .chunks_exact_mut(4)
+            .zip(target.data_mut().chunks_exact_mut(4))
+            .enumerate()
+        {
+            let (x, y) = (i as u8, (i >> 8) as u8);
+            let alpha = x.wrapping_add(offset);
+            s.copy_from_slice(&[x, !x, x.wrapping_add(37), alpha]);
+            d.copy_from_slice(&[y, y.wrapping_add(91), !y, y]);
+        }
+        over(&mut target, &source, (0, 0), clip);
+        for (i, p) in target.data().chunks_exact(4).enumerate() {
+            let (x, y) = (i as u8, (i >> 8) as u8);
+            let alpha = x.wrapping_add(offset);
+            let blend = |s: u8, d: u8| {
+                if alpha == 0 {
+                    return d;
+                }
+                (u32::from(s) + (u32::from(d) * u32::from(255 - alpha) + 127) / 255) as u8
+            };
+            assert_eq!(
+                p,
+                [
+                    blend(x, y),
+                    blend(!x, y.wrapping_add(91)),
+                    blend(x.wrapping_add(37), !y),
+                    blend(alpha, y)
+                ],
+                "alpha {alpha}, source {x}, destination {y}"
+            );
+        }
+    }
+}
+
+#[test]
+fn transparent_and_opaque_rows_respect_clip_edges() {
+    let mut source = Random(7).picture(67, 2);
+    let mut target = Random(8).picture(65, 2);
+    let mut expected = target.clone();
+    for (i, p) in source.data_mut().chunks_exact_mut(4).enumerate() {
+        p[3] = if i < 67 { 0 } else { 255 };
+    }
+    let clip = Rect::new(1, 0, 64, 2);
+    copy(&mut expected, &source, (-1, 0), Rect::new(1, 1, 64, 2));
+    over(&mut target, &source, (-1, 0), clip);
+    assert_eq!(target, expected);
+}
+
+#[test]
+fn conversion_preserves_clipped_damage_for_both_merge_policies() {
+    let image = Random(58).picture(67, 17);
+    for mut damage in [Damage::new(), Damage::with_eager_merging(2)] {
+        for r in [
+            Rect::new(-7, -11, 12, 5),
+            Rect::new(14, 6, 19, 8),
+            Rect::new(31, -7, 66, 3),
+            Rect::new(40, 12, 75, 22),
+            Rect::new(90, 0, 95, 17),
+        ] {
+            damage.add(r);
+        }
+        let mut window = vec![0xdead_beef; image.pixels().len() + 1];
+        convert(&image, &mut window, &damage).expect("conversion");
+        let mut reference = vec![0xdead_beef; window.len()];
+        for r in damage.clipped(bounds(&image)).rects() {
+            for y in r.top..r.bottom {
+                for x in r.left..r.right {
+                    let i = y as usize * image.width() as usize + x as usize;
+                    let p = image.pixels()[i];
+                    reference[i] = u32::from_be_bytes([255, p.red(), p.green(), p.blue()]);
+                }
+            }
+        }
+        assert_eq!(window, reference);
+    }
+}

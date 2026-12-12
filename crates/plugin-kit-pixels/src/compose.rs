@@ -29,8 +29,8 @@ pub fn copy(dst: &mut Pixmap, src: &Pixmap, at: (i32, i32), clip: Rect) {
 }
 
 /// Source-over inside `clip`, with `src`'s top left at `at`. Both pixmaps are premultiplied.
-/// From the CA-72's `glow::lay` and editor composition; [`crate::Sparse`] uses the same
-/// rounded integer arithmetic, so choosing a sparse picture changes no pixel.
+/// Dense composition rounds the destination term to the nearest byte after dividing by 255.
+/// [`crate::Sparse`] uses a different rounding rule.
 pub fn over(dst: &mut Pixmap, src: &Pixmap, at: (i32, i32), clip: Rect) {
     let Some(r) = place(dst, src, at, clip) else {
         return;
@@ -41,16 +41,30 @@ pub fn over(dst: &mut Pixmap, src: &Pixmap, at: (i32, i32), clip: Rect) {
 }
 
 pub(crate) fn blend(dst: &mut [u8], src: &[u8]) {
-    for (d, s) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
-        match s[3] {
-            0 => {}
-            255 => d.copy_from_slice(s),
-            alpha => {
-                let keep = 255 - u16::from(alpha);
-                for c in 0..4 {
-                    d[c] = (u16::from(s[c]) + (u16::from(d[c]) * keep + 127) / 255) as u8;
-                }
-            }
+    let (dst, _) = dst.as_chunks_mut::<4>();
+    let (src, _) = src.as_chunks::<4>();
+    // A row can be skipped or copied wholesale only if the first alpha
+    // permits it. OR and AND check the remaining alphas in parallel.
+    let Some(first) = src.first() else { return };
+    match first[3] {
+        0 if src.iter().fold(0, |a, p| a | p[3]) == 0 => return,
+        255 if src.iter().fold(255, |a, p| a & p[3]) == 255 => {
+            dst.copy_from_slice(src);
+            return;
+        }
+        _ => {}
+    }
+    for (d, s) in dst.iter_mut().zip(src) {
+        let keep = u16::from(255 - s[3]);
+        // The high byte of -alpha is 0 for transparent pixels and 0xff otherwise.
+        // Ignore stray RGB at zero alpha without branching per pixel.
+        let mask = (-i16::from(s[3]) >> 8) as u8;
+        for c in 0..4 {
+            // Exact rounded division by 255 for products up to 255². The
+            // largest intermediate is 65407, so all four lanes fit in u16.
+            let t = u16::from(d[c]) * keep + 128;
+            let retained = (t + (t >> 8)) >> 8;
+            d[c] = (s[c] & mask).wrapping_add(retained as u8);
         }
     }
 }
@@ -68,18 +82,18 @@ pub fn convert(source: &Pixmap, target: &mut [u32], damage: &Damage) -> Result<(
         return Err("the window buffer is smaller than the frame");
     }
     let w = source.width() as usize;
-    for r in damage.clipped(Rect::pixmap(source)).rects() {
+    // Eagerly merged rectangles are already separated by more than their gap.
+    // Clipping can only shrink them, so no second merge or temporary list is needed.
+    let bounds = Rect::pixmap(source);
+    for r in damage.rects().iter().filter_map(|r| r.intersection(bounds)) {
         for y in r.top..r.bottom {
             let start = y as usize * w + r.left as usize;
             let end = y as usize * w + r.right as usize;
             for (d, s) in target[start..end]
                 .iter_mut()
-                .zip(source.data()[start * 4..end * 4].chunks_exact(4))
+                .zip(source.data()[start * 4..end * 4].as_chunks::<4>().0)
             {
-                *d = 0xff00_0000
-                    | (u32::from(s[0]) << 16)
-                    | (u32::from(s[1]) << 8)
-                    | u32::from(s[2]);
+                *d = 0xff00_0000 | (u32::from_be_bytes(*s) >> 8);
             }
         }
     }

@@ -6,12 +6,14 @@
 //! file. Unknown keys survive, including those in newer formats. Unreadable files are left alone.
 //! These functions do file I/O and belong off the audio thread.
 
+mod star;
 mod toml;
 
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+pub use star::StarRecord;
 pub use toml::{encode, encode_preserving, parse, raw_section};
 pub use toml_edit::{Array, Item, Table, TableLike, Value, value};
 

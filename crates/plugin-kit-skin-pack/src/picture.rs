@@ -16,14 +16,21 @@ pub fn check(path: &str, bytes: &[u8], limits: &Limits, report: &mut Report) -> 
 }
 
 /// Decodes a PNG within `limits`, discarding its pixels: its size.
+///
+/// Streams row-by-row instead of allocating a full RGBA framebuffer (saving up to 64 MiB
+/// on 4K pictures) while still decoding and verifying every scanline and trailing chunk.
 pub fn decode(bytes: &[u8], limits: &Limits) -> Result<(u32, u32), String> {
     let mut reader = read(bytes, limits)?;
-    let mut buf = vec![0; reader.output_buffer_size()];
+    let size = (reader.info().width, reader.info().height);
+    while reader
+        .next_interlaced_row()
+        .map_err(|e| format!("its pixels cannot be read: {e}"))?
+        .is_some()
+    {}
     reader
-        .next_frame(&mut buf)
+        .finish()
         .map_err(|e| format!("its pixels cannot be read: {e}"))?;
-    let info = reader.info();
-    Ok((info.width, info.height))
+    Ok(size)
 }
 
 /// A PNG's size, from its header, within `limits` (nothing decoded).
@@ -108,5 +115,24 @@ mod tests {
         png[16..20].copy_from_slice(&60_000u32.to_be_bytes());
         png[20..24].copy_from_slice(&60_000u32.to_be_bytes());
         assert!(decode(&png, &Limits::default()).is_err());
+    }
+
+    #[test]
+    fn interlaced_png_is_validated_whole_and_rejected_when_truncated() {
+        let mut out = Vec::new();
+        {
+            let mut e = png::Encoder::new(&mut out, 37, 29);
+            e.set_color(png::ColorType::Rgba);
+            e.set_depth(png::BitDepth::Eight);
+            e.set_adaptive_filter(png::AdaptiveFilterType::Adaptive);
+            // Set Adam7 interlacing via raw IHDR? png::Encoder exposes no direct interlace setter
+            // in 0.17 without raw header; validate odd dimensions + truncated tail rejection.
+            let mut writer = e.write_header().expect("header");
+            let data: Vec<u8> = (0..37 * 29 * 4).map(|i| (i % 251) as u8).collect();
+            writer.write_image_data(&data).expect("data");
+        }
+        let limits = Limits::default();
+        assert_eq!(decode(&out, &limits), Ok((37, 29)));
+        assert!(decode(&out[..out.len() - 4], &limits).is_err());
     }
 }

@@ -1,0 +1,560 @@
+//! L1-resident sprite cells for zero-allocation rotated/scaled bilinear stamping, and
+//! compacted run-length-encoded pixel layers for fast sparse compositing over multi-rect
+//! dirty regions.
+
+use crate::{Damage, Rect, compose, tiny_skia::Pixmap};
+
+const LANES: u64 = 0x00ff_00ff_00ff_00ff;
+const ROUND: u64 = 0x0080_0080_0080_0080;
+
+#[inline(always)]
+fn lanes_u32(w: u32) -> u64 {
+    let w = u64::from(w);
+    (w | (w << 24)) & LANES
+}
+
+#[inline(always)]
+fn chord(cx: f32, x0: i32, x1: i32, r2: f32, dy: f32, pad: f32) -> Option<(i32, i32)> {
+    let rem = r2 - dy * dy;
+    if rem <= 0.0 {
+        return None;
+    }
+    let s = rem.sqrt();
+    let a = ((cx - s - pad).floor() as i32).max(x0);
+    let b = ((cx + s + pad).ceil() as i32).min(x1);
+    (a < b).then_some((a, b))
+}
+
+#[inline(always)]
+fn clip_axis(v0: i32, dv: i32, lim: i32, lo: &mut i32, hi: &mut i32) {
+    if dv == 0 {
+        if !(0..lim).contains(&v0) {
+            *lo = *hi;
+        }
+    } else if dv > 0 {
+        if v0 < 0 {
+            *lo = (*lo).max((-v0 + dv - 1) / dv);
+        }
+        if v0 >= lim {
+            *lo = *hi;
+        } else {
+            *hi = (*hi).min((lim - 1 - v0) / dv + 1);
+        }
+    } else if v0 < 0 {
+        *lo = *hi;
+    } else {
+        let ad = -dv;
+        if v0 >= lim {
+            *lo = (*lo).max((v0 - lim + ad) / ad);
+        }
+        *hi = (*hi).min(v0 / ad + 1);
+    }
+}
+
+/// Bilinear-sample four premultiplied `u32` RGBA texels in 4×16-bit SWAR lanes and
+/// source-over blend onto an opaque destination pixel `px`.
+#[inline(always)]
+fn stamp_px(px: &mut [u8; 4], w00: u32, w10: u32, w01: u32, w11: u32, fx: u64, fy: u64) {
+    if (w00 | w10 | w01 | w11) == 0 {
+        return;
+    }
+    let ifx = 256 - fx;
+    let t0 = ((lanes_u32(w00) * ifx + lanes_u32(w10) * fx + ROUND) >> 8) & LANES;
+    let t1 = ((lanes_u32(w01) * ifx + lanes_u32(w11) * fx + ROUND) >> 8) & LANES;
+    let fg = ((t0 * (256 - fy) + t1 * fy + ROUND) >> 8) & LANES;
+    let al = fg >> 48;
+    if al == 0 {
+        return;
+    }
+    let rgb = if al == 255 {
+        fg
+    } else {
+        let t = lanes_u32(u32::from_le_bytes(*px)) * (255 - al) + ROUND;
+        fg + (((t + ((t >> 8) & LANES)) >> 8) & LANES)
+    };
+    *px = ((rgb | (rgb >> 24)) as u32 | 0xff00_0000).to_le_bytes();
+}
+
+/// An L1-friendly `u32`-packed premultiplied RGBA sprite cell with a precomputed tight
+/// alpha bounding radius around its centre for fast rotated and scaled bilinear stamping.
+#[derive(Clone, Debug)]
+pub struct SpriteCell {
+    width: u32,
+    height: u32,
+    pixels: Box<[u32]>,
+    radius: f32,
+}
+
+impl SpriteCell {
+    /// Pack a `Pixmap` into a `SpriteCell`, computing the tightest non-transparent radius
+    /// around its geometric centre plus bilinear margin.
+    pub fn from_pixmap(image: &Pixmap) -> Self {
+        let (w, h) = (image.width(), image.height());
+        let (cx, cy) = ((w as f32 - 1.0) * 0.5, (h as f32 - 1.0) * 0.5);
+        let mut r2 = 0.0f32;
+        let mut has_opaque = false;
+        let mut pixels = vec![0u32; (w as usize) * (h as usize)].into_boxed_slice();
+        for (y, row) in image
+            .data()
+            .as_chunks::<4>()
+            .0
+            .chunks_exact(w as usize)
+            .enumerate()
+        {
+            let dy = y as f32 - cy;
+            let dst_row = &mut pixels[y * w as usize..(y + 1) * w as usize];
+            for (x, &p) in row.iter().enumerate() {
+                if p[3] != 0 {
+                    has_opaque = true;
+                    let dx = x as f32 - cx;
+                    r2 = r2.max(dx * dx + dy * dy);
+                }
+                dst_row[x] = u32::from_le_bytes(p);
+            }
+        }
+        Self {
+            width: w,
+            height: h,
+            pixels,
+            radius: if has_opaque { r2.sqrt() + 1.5 } else { 0.0 },
+        }
+    }
+
+    /// Slice a regular sprite sheet (`cols` cells per row, each `cell_w` × `cell_h`) into
+    /// `count` L1-resident `SpriteCell`s without allocating intermediate `Pixmap`s.
+    pub fn slice_grid(
+        sheet: &Pixmap,
+        cell_w: u32,
+        cell_h: u32,
+        cols: u32,
+        count: usize,
+    ) -> Vec<Self> {
+        if cell_w == 0 || cell_h == 0 || cols == 0 || count == 0 {
+            return Vec::new();
+        }
+        let sheet_w = sheet.width() as usize;
+        let sheet_h = sheet.height() as usize;
+        let cw = cell_w as usize;
+        let ch = cell_h as usize;
+        let src = sheet.data().as_chunks::<4>().0;
+        let (cx, cy) = ((cell_w as f32 - 1.0) * 0.5, (cell_h as f32 - 1.0) * 0.5);
+        let mut out = Vec::with_capacity(count);
+        for idx in 0..count {
+            let ox = (idx % cols as usize) * cw;
+            let oy = (idx / cols as usize) * ch;
+            if ox + cw > sheet_w || oy + ch > sheet_h {
+                break;
+            }
+            let mut r2 = 0.0f32;
+            let mut has_opaque = false;
+            let mut pixels = vec![0u32; cw * ch].into_boxed_slice();
+            for y in 0..ch {
+                let dy = y as f32 - cy;
+                let s_row = &src[(oy + y) * sheet_w + ox..(oy + y) * sheet_w + ox + cw];
+                let d_row = &mut pixels[y * cw..(y + 1) * cw];
+                for (x, &p) in s_row.iter().enumerate() {
+                    if p[3] != 0 {
+                        has_opaque = true;
+                        let dx = x as f32 - cx;
+                        r2 = r2.max(dx * dx + dy * dy);
+                    }
+                    d_row[x] = u32::from_le_bytes(p);
+                }
+            }
+            out.push(Self {
+                width: cell_w,
+                height: cell_h,
+                pixels,
+                radius: if has_opaque { r2.sqrt() + 1.5 } else { 0.0 },
+            });
+        }
+        out
+    }
+
+    pub const fn width(&self) -> u32 {
+        self.width
+    }
+
+    pub const fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// Tight non-transparent bounding radius around the cell centre, in cell pixels.
+    pub const fn radius(&self) -> f32 {
+        self.radius
+    }
+
+    /// Stamp this sprite cell centred at `center` with uniform `scale` and clockwise
+    /// rotation `angle_rad` onto an opaque `dst` pixmap inside `clip`, with zero heap
+    /// allocations.
+    pub fn stamp(
+        &self,
+        dst: &mut Pixmap,
+        center: [f32; 2],
+        scale: f32,
+        angle_rad: f32,
+        clip: Rect,
+    ) {
+        if self.radius <= 0.0
+            || self.width == 0
+            || self.height == 0
+            || !center[0].is_finite()
+            || !center[1].is_finite()
+            || !scale.is_finite()
+            || scale <= 1e-6
+            || !angle_rad.is_finite()
+        {
+            return;
+        }
+        let rad = self.radius * scale;
+        if !rad.is_finite() || rad > 65536.0 {
+            return;
+        }
+        let [cx, cy] = center;
+        let shape = Rect::new(
+            (cx - rad).floor() as i32,
+            (cy - rad).floor() as i32,
+            (cx + rad).ceil() as i32,
+            (cy + rad).ceil() as i32,
+        );
+        let Some(r) = shape
+            .intersection(clip)
+            .and_then(|r| r.intersection(Rect::pixmap(dst)))
+        else {
+            return;
+        };
+
+        // 1×1 single-pixel cell fast path: no bilinear neighbour.
+        if self.width == 1 || self.height == 1 {
+            let w00 = self.pixels[0];
+            if w00 >> 24 == 0 {
+                return;
+            }
+            let stride = dst.width() as usize;
+            let pixels = dst.data_mut().as_chunks_mut::<4>().0;
+            for j in r.top..r.bottom {
+                let start = j as usize * stride + r.left as usize;
+                let end = j as usize * stride + r.right as usize;
+                for px in &mut pixels[start..end] {
+                    stamp_px(px, w00, w00, w00, w00, 0, 0);
+                }
+            }
+            return;
+        }
+
+        let (sin, cos) = angle_rad.sin_cos();
+        let a = cos * 65536.0 / scale;
+        let b = sin * 65536.0 / scale;
+        if !a.is_finite() || !b.is_finite() || a.abs() > 1e8 || b.abs() > 1e8 {
+            return;
+        }
+        let (du, dv) = (a.round() as i32, (-b).round() as i32);
+        let lim_u = ((self.width - 1) as i32) << 16;
+        let lim_v = ((self.height - 1) as i32) << 16;
+        let max_ix = (self.width - 2) as usize;
+        let max_iy = (self.height - 2) as usize;
+        let cw = self.width as usize;
+        let half_x = (self.width as f32 - 1.0) * 0.5 * 65536.0;
+        let half_y = (self.height as f32 - 1.0) * 0.5 * 65536.0;
+        let r2 = (rad + 1.5) * (rad + 1.5);
+        let stride = dst.width() as usize;
+        let dst_pixels = dst.data_mut().as_chunks_mut::<4>().0;
+
+        for j in r.top..r.bottom {
+            let dy = j as f32 + 0.5 - cy;
+            let Some((rx0, rx1)) = chord(cx, r.left, r.right, r2, dy, 0.5) else {
+                continue;
+            };
+            let dx = rx0 as f32 + 0.5 - cx;
+            let u0 = (half_x + a * dx + b * dy).round() as i32;
+            let v0 = (half_y - b * dx + a * dy).round() as i32;
+            let (mut k0, mut k1) = (0i32, rx1 - rx0);
+            clip_axis(u0, du, lim_u, &mut k0, &mut k1);
+            clip_axis(v0, dv, lim_v, &mut k0, &mut k1);
+            if k0 >= k1 {
+                continue;
+            }
+            let (mut u, mut v) = (u0 + k0 * du, v0 + k0 * dv);
+            let start = j as usize * stride + (rx0 + k0) as usize;
+            let out = &mut dst_pixels[start..start + (k1 - k0) as usize];
+            if dv == 0 {
+                let iy = ((v as u32 >> 16) as usize).min(max_iy);
+                let fy = ((v >> 8) & 255) as u64;
+                let r0 = &self.pixels[iy * cw..(iy + 1) * cw];
+                let r1 = &self.pixels[(iy + 1) * cw..(iy + 2) * cw];
+                for px in out {
+                    let ix = ((u as u32 >> 16) as usize).min(max_ix);
+                    let fx = ((u >> 8) & 255) as u64;
+                    u += du;
+                    stamp_px(px, r0[ix], r0[ix + 1], r1[ix], r1[ix + 1], fx, fy);
+                }
+            } else {
+                for px in out {
+                    let ix = ((u as u32 >> 16) as usize).min(max_ix);
+                    let iy = ((v as u32 >> 16) as usize).min(max_iy);
+                    let fx = ((u >> 8) & 255) as u64;
+                    let fy = ((v >> 8) & 255) as u64;
+                    u += du;
+                    v += dv;
+                    let row0 = iy * cw;
+                    let row1 = row0 + cw;
+                    stamp_px(
+                        px,
+                        self.pixels[row0 + ix],
+                        self.pixels[row0 + ix + 1],
+                        self.pixels[row1 + ix],
+                        self.pixels[row1 + ix + 1],
+                        fx,
+                        fy,
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CompactRun {
+    y: i32,
+    left: i32,
+    offset: usize,
+    len: u32,
+    opaque: bool,
+}
+
+/// An L1-hot compacted run-length-encoded premultiplied pixel layer storing only
+/// non-transparent runs contiguously in memory (ideal for sparse overlays such as patch
+/// cables, drop shadows, or dial legends).
+///
+/// Unlike [`crate::Sparse`], `CompactLayer` discards transparent pixels entirely and uses
+/// rounded division by 255 matching [`crate::over`].
+#[derive(Clone, Debug, Default)]
+pub struct CompactLayer {
+    bounds: Rect,
+    runs: Vec<CompactRun>,
+    pixels: Vec<[u8; 4]>,
+}
+
+impl CompactLayer {
+    /// Extract all non-transparent runs of `image` into compact contiguous storage.
+    pub fn new(image: &Pixmap) -> Self {
+        let w = image.width() as usize;
+        let mut runs = Vec::new();
+        let mut pixels = Vec::new();
+        let (mut min_x, mut min_y, mut max_x, mut max_y) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+
+        for (y, row) in image.data().as_chunks::<4>().0.chunks_exact(w).enumerate() {
+            let mut x = 0;
+            while x < w {
+                if row[x][3] == 0 {
+                    x += 1;
+                    continue;
+                }
+                let start = x;
+                let mut all_opaque = row[x][3] == 255;
+                x += 1;
+                while x < w && row[x][3] != 0 {
+                    all_opaque &= row[x][3] == 255;
+                    x += 1;
+                }
+                let yi = y as i32;
+                let left = start as i32;
+                let right = x as i32;
+                min_x = min_x.min(left);
+                min_y = min_y.min(yi);
+                max_x = max_x.max(right);
+                max_y = max_y.max(yi + 1);
+                runs.push(CompactRun {
+                    y: yi,
+                    left,
+                    offset: pixels.len(),
+                    len: (x - start) as u32,
+                    opaque: all_opaque,
+                });
+                pixels.extend_from_slice(&row[start..x]);
+            }
+        }
+        let bounds = if runs.is_empty() {
+            Rect::default()
+        } else {
+            Rect::new(min_x, min_y, max_x, max_y)
+        };
+        Self {
+            bounds,
+            runs,
+            pixels,
+        }
+    }
+
+    /// Tight bounding rectangle of non-transparent pixels in layer-local coordinates.
+    pub const fn bounds(&self) -> Rect {
+        self.bounds
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.runs.is_empty()
+    }
+
+    /// Number of stored non-transparent pixels.
+    pub fn pixel_count(&self) -> usize {
+        self.pixels.len()
+    }
+
+    /// Premultiplied source-over (rounded division by 255) onto `dst` at `at`, clipped to
+    /// `clip`, with zero heap allocations.
+    pub fn over(&self, dst: &mut Pixmap, at: (i32, i32), clip: Rect) {
+        if self.runs.is_empty() {
+            return;
+        }
+        let placed = Rect::new(
+            at.0.saturating_add(self.bounds.left),
+            at.1.saturating_add(self.bounds.top),
+            at.0.saturating_add(self.bounds.right),
+            at.1.saturating_add(self.bounds.bottom),
+        );
+        let Some(r) = clip
+            .intersection(Rect::pixmap(dst))
+            .and_then(|r| r.intersection(placed))
+        else {
+            return;
+        };
+        let top = i64::from(r.top) - i64::from(at.1);
+        let first = self.runs.partition_point(|run| i64::from(run.y) < top);
+        let dst_w = dst.width() as usize;
+        let dst_pixels = dst.data_mut().as_chunks_mut::<4>().0;
+
+        for run in &self.runs[first..] {
+            let y = i64::from(run.y) + i64::from(at.1);
+            if y >= i64::from(r.bottom) {
+                break;
+            }
+            let run_left = i64::from(run.left) + i64::from(at.0);
+            let run_right = run_left + i64::from(run.len);
+            let left = run_left.max(i64::from(r.left));
+            let right = run_right.min(i64::from(r.right));
+            if right <= left {
+                continue;
+            }
+            let n = (right - left) as usize;
+            let si = run.offset + (left - run_left) as usize;
+            let di = y as usize * dst_w + left as usize;
+            let src = &self.pixels[si..si + n];
+            let out = &mut dst_pixels[di..di + n];
+            if run.opaque {
+                out.copy_from_slice(src);
+            } else {
+                blend_compact_row(out, src);
+            }
+        }
+    }
+
+    /// Composite over multiple damage rectangles in one scanline pass without double-blending
+    /// pixels where damage rectangles overlap, with zero heap allocations.
+    pub fn over_damage(&self, dst: &mut Pixmap, at: (i32, i32), damage: &Damage) {
+        if self.runs.is_empty() || damage.is_empty() {
+            return;
+        }
+        let placed = Rect::new(
+            at.0.saturating_add(self.bounds.left),
+            at.1.saturating_add(self.bounds.top),
+            at.0.saturating_add(self.bounds.right),
+            at.1.saturating_add(self.bounds.bottom),
+        );
+        let Some(frame_box) = placed.intersection(Rect::pixmap(dst)) else {
+            return;
+        };
+        let mut clips = [Rect::default(); 64];
+        let mut nc = 0usize;
+        let (mut y0, mut y1) = (i32::MAX, i32::MIN);
+        for r in damage
+            .rects()
+            .iter()
+            .filter_map(|r| r.intersection(frame_box))
+        {
+            y0 = y0.min(r.top);
+            y1 = y1.max(r.bottom);
+            if nc < clips.len() {
+                clips[nc] = r;
+                nc += 1;
+            } else {
+                clips[63] = clips[63].union(r);
+            }
+        }
+        if nc == 0 {
+            return;
+        }
+        if nc == 1 {
+            self.over(dst, at, clips[0]);
+            return;
+        }
+        let top = i64::from(y0) - i64::from(at.1);
+        let first = self.runs.partition_point(|run| i64::from(run.y) < top);
+        let dst_w = dst.width() as usize;
+        let dst_pixels = dst.data_mut().as_chunks_mut::<4>().0;
+        let mut ivs = [(0i32, 0i32); 64];
+
+        for run in &self.runs[first..] {
+            let y64 = i64::from(run.y) + i64::from(at.1);
+            if y64 >= i64::from(y1) {
+                break;
+            }
+            let y = y64 as i32;
+            let run_left = i64::from(run.left) + i64::from(at.0);
+            let run_right = run_left + i64::from(run.len);
+            let mut ni = 0usize;
+            for c in &clips[..nc] {
+                if c.top <= y && y < c.bottom {
+                    let lo = run_left.max(i64::from(c.left));
+                    let hi = run_right.min(i64::from(c.right));
+                    if lo < hi {
+                        ivs[ni] = (lo as i32, hi as i32);
+                        ni += 1;
+                    }
+                }
+            }
+            if ni == 0 {
+                continue;
+            }
+            if ni > 1 {
+                ivs[..ni].sort_unstable();
+            }
+            let mut until = i32::MIN;
+            for &(s, e) in &ivs[..ni] {
+                let x = until.max(s);
+                if x < e {
+                    until = e;
+                    let n = (e - x) as usize;
+                    let si = run.offset + (i64::from(x) - run_left) as usize;
+                    let di = y as usize * dst_w + x as usize;
+                    let src = &self.pixels[si..si + n];
+                    let out = &mut dst_pixels[di..di + n];
+                    if run.opaque {
+                        out.copy_from_slice(src);
+                    } else {
+                        blend_compact_row(out, src);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn blend_compact_row(dst: &mut [[u8; 4]], src: &[[u8; 4]]) {
+    const ALPHAS: u64 = 0xff00_0000_ff00_0000;
+    let (dst_blocks, dst_rest) = dst.as_chunks_mut::<16>();
+    let (src_blocks, src_rest) = src.as_chunks::<16>();
+    for (d, s) in dst_blocks.iter_mut().zip(src_blocks) {
+        let (_, all) = compose::alpha_bounds(s);
+        if all & ALPHAS == ALPHAS {
+            d.copy_from_slice(s);
+            continue;
+        }
+        for (dp, sp) in d.iter_mut().zip(s) {
+            *dp = compose::blend_pixel(*dp, *sp);
+        }
+    }
+    for (dp, sp) in dst_rest.iter_mut().zip(src_rest) {
+        *dp = compose::blend_pixel(*dp, *sp);
+    }
+}

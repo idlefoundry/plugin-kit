@@ -224,3 +224,58 @@ fn box_passes_keep_the_released_unclamped_round_off() {
     c.blur(1.0).unwrap();
     assert_eq!(c.data()[5].to_bits(), 2838145707);
 }
+
+#[test]
+fn blur_preserves_half_opacity_tint_at_the_rounding_boundary() {
+    let mut c = Coverage::new(32, 32).expect("mask");
+    c.disc((16.0, 16.0), 12.8, 1.0);
+    c.blur(1.0).expect("blur");
+    let mut frame = Pixmap::new(32, 32).expect("frame");
+    frame.fill(plugin_kit_pixels::tiny_skia::Color::WHITE);
+    c.tint(&mut frame, [0; 3], 0.5, (0, 0));
+    // The released sum is one ULP above 1 here. Capping it before tint
+    // rounds the output up to 128, changing a visible pixel.
+    assert_eq!(frame.pixel(15, 7).expect("interior").red(), 127);
+}
+
+#[test]
+fn tint_blocks_and_tail_match_scalar_rounding_including_half_boundaries() {
+    let mut c = Coverage::new(51, 257).expect("mask");
+    let mut base = Pixmap::new(51, 257).expect("frame");
+    for (i, (v, px)) in c
+        .data_mut()
+        .iter_mut()
+        .zip(base.data_mut().chunks_exact_mut(4))
+        .enumerate()
+    {
+        *v = match i % 51 {
+            0..16 => 0.0,
+            16..31 => -f32::EPSILON,
+            31 | 50 => 0.5_f32.next_down(),
+            32 | 49 => 0.5,
+            _ => (i % 257) as f32 / 256.0,
+        };
+        let a = (i / 51).min(255) as u8;
+        px.copy_from_slice(&[0, a / 2, a, a]);
+    }
+    for opacity in [1.0, 0.8, 0.5, 0.01] {
+        let mut got = base.clone();
+        let mut want = base.clone();
+        c.tint_clipped(
+            &mut got,
+            [1, 173, 235],
+            opacity,
+            (0, 0),
+            Rect::new(0, 0, 51, 257),
+        );
+        for (&v, px) in c.data().iter().zip(want.data_mut().chunks_exact_mut(4)) {
+            let a = v * opacity;
+            if a > 0.0 {
+                for (d, s) in px.iter_mut().zip([1.0, 173.0, 235.0, 255.0]) {
+                    *d = (s * a + f32::from(*d) * (1.0 - a)).round() as u8;
+                }
+            }
+        }
+        assert_eq!(got, want, "opacity {opacity}");
+    }
+}

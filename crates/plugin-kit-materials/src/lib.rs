@@ -272,7 +272,7 @@ pub type Disc = (f32, f32, f32);
 /// shape (where they overlap, covered once), in `colour` at `alpha`: as a path of circles is
 /// filled, its rims smoothed over a pixel, but in a fraction of the time (thousands of a
 /// display's dots, as a path, took most of a frame). `cover` is the frame's size, nothing in
-/// it, and is left so.
+/// it, and is left so. Non-finite discs and non-positive radii draw nothing.
 pub fn discs(
     frame: &mut Pixmap,
     cover: &mut [u8],
@@ -285,16 +285,22 @@ pub fn discs(
         return;
     }
     let bounds = |&(x, y, rad): &Disc| {
-        (
+        if !rad.is_finite() || rad <= 0.0 || !x.is_finite() || !y.is_finite() {
+            return None;
+        }
+        let (x0, y0, x1, y1) = (
             ((x - rad - 1.0).floor() as i32).max(0),
             ((y - rad - 1.0).floor() as i32).max(0),
             ((x + rad + 1.0).ceil() as i32).min(w),
             ((y + rad + 1.0).ceil() as i32).min(h),
-        )
+        );
+        (x0 < x1 && y0 < y1).then_some((x0, y0, x1, y1))
     };
     for d in at {
         let &(x, y, rad) = d;
-        let (x0, y0, x1, y1) = bounds(d);
+        let Some((x0, y0, x1, y1)) = bounds(d) else {
+            continue;
+        };
         let max_r2 = (rad + 0.5) * (rad + 0.5);
         let edge = |px: i32, py: i32| {
             let (dx, dy) = (px as f32 + 0.5 - x, py as f32 + 0.5 - y);
@@ -315,7 +321,6 @@ pub fn discs(
         } else {
             1.0
         };
-        let scale_c = k * 255.0;
         for py in y0..y1 {
             let dy = py as f32 + 0.5 - y;
             let dy2 = dy * dy;
@@ -326,17 +331,18 @@ pub fn discs(
             let span_cov = &mut cover[row + x0 as usize..row + x1 as usize];
             for (idx, dst) in span_cov.iter_mut().enumerate() {
                 let dx = (x0 + idx as i32) as f32 + 0.5 - x;
-                let c =
-                    ((rad - (dx * dx + dy2).sqrt() + 0.5).clamp(0.0, 1.0) * scale_c).round() as u8;
+                let c = ((rad - (dx * dx + dy2).sqrt() + 0.5).clamp(0.0, 1.0) * k * 255.0).round()
+                    as u8;
                 *dst = (*dst).max(c);
             }
         }
     }
     let pixels = frame.data_mut().as_chunks_mut::<4>().0;
     let (rf, gf, bf) = (f32::from(r), f32::from(g), f32::from(b));
-    let alpha_step = alpha / 255.0;
     for d in at {
-        let (x0, y0, x1, y1) = bounds(d);
+        let Some((x0, y0, x1, y1)) = bounds(d) else {
+            continue;
+        };
         for py in y0..y1 {
             let start = (py * w + x0) as usize;
             let end = (py * w + x1) as usize;
@@ -345,7 +351,7 @@ pub fn discs(
                 if c == 0 {
                     continue;
                 }
-                let a = f32::from(c) * alpha_step;
+                let a = alpha * f32::from(c) / 255.0;
                 let keep = 1.0 - a;
                 p[0] = (rf * a + f32::from(p[0]) * keep).round() as u8;
                 p[1] = (gf * a + f32::from(p[1]) * keep).round() as u8;
@@ -1013,6 +1019,66 @@ mod gear_tests {
                 };
                 assert_eq!(out.pixel(x, y), src.pixel(sx, y), "({x},{y})");
             }
+        }
+    }
+
+    #[test]
+    fn discs_match_scalar_coverage_and_ignore_offscreen_or_invalid_discs() {
+        let mut seed = 0x5eed_u32;
+        let mut random = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 8) as f32 / 16777216.0
+        };
+        let mut cover = [0u8; 24 * 16];
+        let mut frame = Pixmap::new(24, 16).expect("frame");
+        for i in 0..1024 {
+            let y = random() * 16.0;
+            let offscreen = if i % 2 == 0 { -16.0 } else { 40.0 };
+            let invalid = [0.0, -0.1, -10.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY];
+            let at = [
+                (offscreen + random(), y, random() * 10.0),
+                (10.5, 8.5, invalid[i % invalid.len()]),
+                (f32::NAN, y, 1.0),
+                (random() * 32.0 - 4.0, random() * 24.0 - 4.0, random() * 6.0),
+                (random() * 24.0, y, random() * 2.0),
+            ];
+            let alpha = random();
+            frame.fill(resvg::tiny_skia::Color::from_rgba8(24, 36, 48, 255));
+            let mut expected = frame.clone();
+            // Reference the original scalar arithmetic over the entire frame, with
+            // invalid radii defined to contribute nothing.
+            let mut mask = [0u8; 24 * 16];
+            for &(x, y, radius) in &at {
+                if !radius.is_finite() || radius <= 0.0 || !x.is_finite() {
+                    continue;
+                }
+                let edge = |j: usize| {
+                    let dx = (j % 24) as f32 + 0.5 - x;
+                    let dy = (j / 24) as f32 + 0.5 - y;
+                    (radius - (dx * dx + dy * dy).sqrt() + 0.5).clamp(0.0, 1.0)
+                };
+                let k = if radius < 2.0 {
+                    let sum: f32 = (0..mask.len()).map(edge).sum();
+                    if sum == 0.0 {
+                        continue;
+                    }
+                    (std::f32::consts::PI * radius * radius / sum).min(1.0)
+                } else {
+                    1.0
+                };
+                for (j, c) in mask.iter_mut().enumerate() {
+                    *c = (*c).max((edge(j) * k * 255.0).round() as u8);
+                }
+            }
+            for (px, c) in expected.data_mut().chunks_exact_mut(4).zip(mask) {
+                let a = alpha * f32::from(c) / 255.0;
+                for (d, s) in px.iter_mut().zip([255.0, 127.0, 16.0, 255.0]) {
+                    *d = (s * a + f32::from(*d) * (1.0 - a)).round() as u8;
+                }
+            }
+            discs(&mut frame, &mut cover, &at, (255, 127, 16), alpha);
+            assert_eq!(frame, expected, "case {i}: {at:?}");
+            assert!(cover.iter().all(|&c| c == 0));
         }
     }
 

@@ -13,9 +13,9 @@ use crate::{
 
 /// A coverage mask, zero to one a pixel. Shapes add their coverage, capped at one.
 ///
-/// Internal scratch buffers for [`Self::blur`], [`Self::stroke`], and [`Self::disc`] are
-/// retained across calls so repeated frames perform zero heap allocations. Call
-/// [`Self::reserve_scratch`] at setup time if even the first frame must not allocate.
+/// [`Self::blur`] reuses its scratch buffer and [`Self::tint_clipped`] needs no
+/// allocation. [`Self::disc`] and [`Self::stroke`] reuse a scratch [`Pixmap`],
+/// but tiny-skia can still allocate internally for paths.
 pub struct Coverage {
     width: u32,
     height: u32,
@@ -67,9 +67,10 @@ impl Coverage {
         })
     }
 
-    /// Pre-allocate internal blur and rasterization scratch buffers so subsequent
-    /// [`Self::blur`], [`Self::stroke`], and [`Self::disc`] calls perform zero heap
-    /// allocations from the very first frame.
+    /// Reserve the blur buffer and reusable drawing [`Pixmap`] at setup. Both
+    /// [`Self::blur`] and [`Self::tint_clipped`] then allocate nothing from the
+    /// first frame. [`Self::disc`] and [`Self::stroke`] still use tiny-skia's
+    /// internal path allocator.
     pub fn reserve_scratch(&mut self) {
         if self.blur_scratch.len() != self.data.len() {
             self.blur_scratch.resize(self.data.len(), 0.0);
@@ -253,7 +254,9 @@ impl Coverage {
 
     /// Three box passes each way, approximating a Gaussian of `sigma` pixels. Outside the
     /// mask is zero, so edge light can leave it. Below 0.3 pixels is unchanged, as in the
-    /// source. Invalid or unrepresentable spreads fail before changing the mask.
+    /// source. Floating-point roundoff can leave values just outside the unit interval.
+    /// These are retained because clamping can change byte rounding in [`Self::tint`].
+    /// Invalid or unrepresentable spreads fail before changing the mask.
     pub fn blur(&mut self, sigma: f32) -> Result<(), &'static str> {
         if !sigma.is_finite() || sigma < 0.0 {
             return Err("the blur spread must be finite and non-negative");
@@ -317,6 +320,21 @@ impl Coverage {
         let src_x0 = (i64::from(r.left) - i64::from(at.0)) as usize;
         let dst_x0 = r.left as usize;
         let (sr, sg, sb) = (f32::from(rgb[0]), f32::from(rgb[1]), f32::from(rgb[2]));
+        // Adding 0.5 directly also rounds its immediate predecessor up to
+        // one. The next smaller bias keeps that value below one, while ties
+        // (including 0.5 itself) still round up without a scalar roundf call.
+        let byte = |v: f32| (v + 0.5_f32.next_down()) as u8;
+        let tint_pixel = |c: f32, px: &mut [u8; 4]| {
+            let a = c * opacity;
+            if a <= 0.0 {
+                return;
+            }
+            let keep = 1.0 - a;
+            px[0] = byte(sr * a + f32::from(px[0]) * keep);
+            px[1] = byte(sg * a + f32::from(px[1]) * keep);
+            px[2] = byte(sb * a + f32::from(px[2]) * keep);
+            px[3] = byte(255.0 * a + f32::from(px[3]) * keep);
+        };
         let dst_pixels = dst.data_mut().as_chunks_mut::<4>().0;
 
         for y in r.top..r.bottom {
@@ -328,28 +346,17 @@ impl Coverage {
             let (cov_blocks, cov_rest) = cov_row.as_chunks::<16>();
             let (dst_blocks, dst_rest) = dst_row.as_chunks_mut::<16>();
             for (cb, db) in cov_blocks.iter().zip(dst_blocks.iter_mut()) {
-                if !cb.iter().any(|&v| v > 0.0) {
+                // A non-short-circuit reduction lets the compiler test the whole
+                // block with packed compares, including on baseline x86-64.
+                if !cb.iter().fold(false, |lit, &v| lit | (v > 0.0)) {
                     continue;
                 }
                 for (&c, px) in cb.iter().zip(db.iter_mut()) {
-                    let a = (c * opacity).max(0.0);
-                    let keep = 1.0 - a;
-                    px[0] = (sr * a + f32::from(px[0]) * keep).round().min(255.0) as u8;
-                    px[1] = (sg * a + f32::from(px[1]) * keep).round().min(255.0) as u8;
-                    px[2] = (sb * a + f32::from(px[2]) * keep).round().min(255.0) as u8;
-                    px[3] = (255.0 * a + f32::from(px[3]) * keep).round().min(255.0) as u8;
+                    tint_pixel(c, px);
                 }
             }
             for (&c, px) in cov_rest.iter().zip(dst_rest.iter_mut()) {
-                let a = c * opacity;
-                if a <= 0.0 {
-                    continue;
-                }
-                let keep = 1.0 - a;
-                px[0] = (sr * a + f32::from(px[0]) * keep).round().min(255.0) as u8;
-                px[1] = (sg * a + f32::from(px[1]) * keep).round().min(255.0) as u8;
-                px[2] = (sb * a + f32::from(px[2]) * keep).round().min(255.0) as u8;
-                px[3] = (255.0 * a + f32::from(px[3]) * keep).round().min(255.0) as u8;
+                tint_pixel(c, px);
             }
         }
     }

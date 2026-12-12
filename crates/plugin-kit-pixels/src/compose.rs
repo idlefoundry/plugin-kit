@@ -269,6 +269,11 @@ pub fn convert_region_scaled_into(
     let sy_scale = sh as f64 / dh as f64;
     let inv_sx = dw as f64 / sw as f64;
     let inv_sy = dh as f64 / sh as f64;
+    // A changed texel contributes half a source pixel beyond its edges.
+    // Destination centres are inset by half a destination pixel. Round the
+    // remaining support outwards, retaining the one-pixel minimum margin.
+    let margin_x = (((inv_sx - 1.0) * 0.5).ceil() as usize).max(1);
+    let margin_y = (((inv_sy - 1.0) * 0.5).ceil() as usize).max(1);
     let max_sx = sw.saturating_sub(2);
     let max_sy = sh.saturating_sub(2);
     let x_step_one = usize::from(sw >= 2);
@@ -284,10 +289,10 @@ pub fn convert_region_scaled_into(
         let ry1 = (r.bottom - region.top) as f64;
         let dx0 = (rx0 * inv_sx).floor().max(0.0) as usize;
         let dy0 = (ry0 * inv_sy).floor().max(0.0) as usize;
-        let dx0 = dx0.saturating_sub(1);
-        let dy0 = dy0.saturating_sub(1);
-        let dx1 = ((rx1 * inv_sx).ceil().max(0.0) as usize + 1).min(dw);
-        let dy1 = ((ry1 * inv_sy).ceil().max(0.0) as usize + 1).min(dh);
+        let dx0 = dx0.saturating_sub(margin_x);
+        let dy0 = dy0.saturating_sub(margin_y);
+        let dx1 = ((rx1 * inv_sx).ceil().max(0.0) as usize + margin_x).min(dw);
+        let dy1 = ((ry1 * inv_sy).ceil().max(0.0) as usize + margin_y).min(dh);
         if dx1 <= dx0 || dy1 <= dy0 {
             continue;
         }

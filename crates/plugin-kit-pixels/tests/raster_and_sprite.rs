@@ -740,10 +740,10 @@ fn adversarial_edge_cases_never_panic_on_nan_extreme_or_degenerate_inputs() {
     cell1.stamp(&mut one, [0.0, 0.0], 1.0, f32::NAN, Rect::new(0, 0, 1, 1));
     cell1.stamp(&mut one, [0.5, 0.5], 1.0, 0.5, Rect::new(0, 0, 1, 1));
 
-    // >64-vertex polygon fallback works cleanly.
+    // >96-vertex polygon fallback works cleanly.
     let mut big_poly = Vec::new();
-    for i in 0..80 {
-        let a = std::f32::consts::TAU * i as f32 / 80.0;
+    for i in 0..100 {
+        let a = std::f32::consts::TAU * i as f32 / 100.0;
         big_poly.push([32.0 + 20.0 * a.cos(), 32.0 + 20.0 * a.sin()]);
     }
     let mut canvas = Pixmap::new(64, 64).expect("canvas");
@@ -754,4 +754,183 @@ fn adversarial_edge_cases_never_panic_on_nan_extreme_or_degenerate_inputs() {
     let mut four_k = Pixmap::new(3840, 40).expect("4k strip");
     raster::fill_rrect(&mut four_k, 10.0, 4.0, 3820.0, 32.0, 8.0, red);
     assert_eq!(four_k.pixel(1920, 20).expect("mid").red(), 255);
+}
+
+#[test]
+fn thick_round_strokes_keep_both_caps_and_match_tiny_skia() {
+    let (a, b) = ([540.0, 540.0], [980.0, 870.0]);
+    let color = Color::from_rgba8(201, 125, 43, 193);
+    let mut original = Pixmap::new(1520, 1410).expect("frame");
+    original.fill(Color::from_rgba8(8, 16, 24, 255));
+    let mut pb = PathBuilder::new();
+    pb.move_to(a[0], a[1]);
+    pb.line_to(b[0], b[1]);
+    let path = pb.finish().expect("line");
+    let mut paint = Paint::default();
+    paint.set_color(color);
+    for width in [530.0, 600.0, 1000.0] {
+        let mut want = original.clone();
+        let stroke = Stroke {
+            width,
+            line_cap: LineCap::Round,
+            line_join: LineJoin::Round,
+            ..Stroke::default()
+        };
+        want.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+        let mut got = original.clone();
+        raster::stroke_round_line(&mut got, a, b, width, color);
+        assert_eq!(diff_pixels(&got, &want), 0, "width {width}");
+        let clip = Rect::new(222, 205, 1300, 1093);
+        let mut got = original.clone();
+        raster::stroke_round_line_clipped(&mut got, a, b, width, color, clip);
+        assert_eq!(
+            diff_pixels_in_clip(&got, &want, &original, clip),
+            0,
+            "clipped width {width}"
+        );
+    }
+}
+
+#[test]
+fn upscaled_dirty_pixels_match_a_full_redraw_including_cropped_regions() {
+    let mut rng = Rng(0x5566_7788);
+    for (dw, dh) in [(56, 42), (64, 48), (128, 96), (128, 12), (16, 96)] {
+        let mut src = Pixmap::new(16, 12).expect("source");
+        let mut padded = Pixmap::new(23, 19).expect("backing");
+        let region = Rect::new(3, 5, 19, 17);
+        let mut got = vec![0xff00_0000; (dw * dh) as usize];
+        let mut cropped = got.clone();
+        let mut want = got.clone();
+        let mut out = Vec::new();
+        for i in 0..40 {
+            let (x, y) = match i {
+                0 => (6, 4),
+                1 => (0, 0),
+                2 => (15, 11),
+                _ => ((rng.next() % 16) as i32, (rng.next() % 12) as i32),
+            };
+            let color = [255, (i * 5) as u8, 192, 255];
+            let offset = (y * 16 + x) as usize * 4;
+            src.data_mut()[offset..offset + 4].copy_from_slice(&color);
+            let offset = ((y + 5) * 23 + x + 3) as usize * 4;
+            padded.data_mut()[offset..offset + 4].copy_from_slice(&color);
+            convert_scaled_into(
+                &src,
+                &mut want,
+                dw,
+                dh,
+                &Damage::full(Rect::new(0, 0, 16, 12)),
+                &mut out,
+            )
+            .expect("full");
+            convert_scaled_into(
+                &src,
+                &mut got,
+                dw,
+                dh,
+                &Damage::full(Rect::new(x, y, x + 1, y + 1)),
+                &mut out,
+            )
+            .expect("dirty");
+            convert_region_scaled_into(
+                &padded,
+                region,
+                &mut cropped,
+                dw,
+                dh,
+                &Damage::full(Rect::new(x + 3, y + 5, x + 4, y + 6)),
+                &mut out,
+            )
+            .expect("cropped");
+            for frame in [&got, &cropped] {
+                let stale = frame.iter().zip(&want).filter(|(a, b)| a != b).count();
+                assert_eq!(stale, 0, "{dw}x{dh}, source ({x},{y})");
+            }
+        }
+    }
+}
+
+#[test]
+fn compact_layer_many_rects_blend_only_the_exact_union_once() {
+    let mut src = Pixmap::new(210, 120).expect("source");
+    src.fill(Color::from_rgba8(200, 50, 90, 120));
+    let layer = CompactLayer::new(&src);
+    let mut base = src.clone();
+    base.fill(Color::from_rgba8(30, 40, 50, 255));
+    for count in [70, 100] {
+        for diagonal in [true, false] {
+            let mut damage = Damage::new();
+            for i in (0..count).rev() {
+                let (x, y) = if diagonal { (i, i) } else { (2 * i, 30) };
+                damage.add(Rect::new(x, y, x + 1, y + 1));
+            }
+            let mut want = base.clone();
+            for &r in damage.rects() {
+                over(&mut want, &src, (0, 0), r);
+            }
+            let mut got = base.clone();
+            layer.over_damage(&mut got, (0, 0), &damage);
+            assert_eq!(diff_pixels(&got, &want), 0, "{count}, diagonal={diagonal}");
+            // Duplicate the first and last clips across the stack capacity boundary.
+            damage.add(damage.rects()[0]);
+            damage.add(damage.rects()[count as usize - 1]);
+            let mut got = base.clone();
+            layer.over_damage(&mut got, (0, 0), &damage);
+            assert_eq!(
+                diff_pixels(&got, &want),
+                0,
+                "overlap, {count}, diagonal={diagonal}"
+            );
+        }
+    }
+}
+
+#[test]
+fn single_texel_axes_keep_their_footprint_and_interpolate_along_the_strip() {
+    for (w, h) in [(32, 1), (1, 32), (1, 1)] {
+        let mut src = Pixmap::new(w, h).expect("cell");
+        for (i, p) in src.data_mut().chunks_exact_mut(4).enumerate() {
+            let k = i as u8;
+            p.copy_from_slice(&[4 * k, 128 - 3 * k, 2 * k, 128]);
+        }
+        let cell = SpriteCell::from_pixmap(&src);
+        for (scale, angle) in [
+            (1.0, 0.0),
+            (2.0, 0.0),
+            (1.0, std::f32::consts::FRAC_PI_2),
+            (2.5, 0.71),
+            (0.75, -0.4),
+        ] {
+            let mut got = Pixmap::new(100, 100).expect("frame");
+            got.fill(Color::from_rgba8(30, 60, 90, 255));
+            let mut want = got.clone();
+            let clip = Rect::new(25, 19, 89, 80);
+            cell.stamp(&mut got, [50.0, 50.0], scale, angle, clip);
+            // Inverse-map destination pixel centres into the half-open source footprint.
+            let (sin, cos) = angle.sin_cos();
+            for y in clip.top..clip.bottom {
+                for x in clip.left..clip.right {
+                    let (dx, dy) = (x as f32 - 49.5, y as f32 - 49.5);
+                    let u = (dx * cos + dy * sin) / scale + w as f32 / 2.0;
+                    let v = (dy * cos - dx * sin) / scale + h as f32 / 2.0;
+                    if !(0.0..w as f32).contains(&u) || !(0.0..h as f32).contains(&v) {
+                        continue;
+                    }
+                    let last = (w.max(h) - 1) as usize;
+                    let t = (if w > 1 { u - 0.5 } else { v - 0.5 }).clamp(0.0, last as f32);
+                    let i = t.floor() as usize;
+                    let j = (i + 1).min(last);
+                    let f = (t.fract() * 256.0) as u32;
+                    let offset = (y * 100 + x) as usize * 4;
+                    for (c, dst) in want.data_mut()[offset..offset + 3].iter_mut().enumerate() {
+                        let a = u32::from(src.data()[i * 4 + c]);
+                        let b = u32::from(src.data()[j * 4 + c]);
+                        let fg = (a * (256 - f) + b * f + 128) >> 8;
+                        *dst = (fg + (u32::from(*dst) * 127 + 127) / 255) as u8;
+                    }
+                }
+            }
+            assert_eq!(diff_pixels(&got, &want), 0, "{w}x{h} at {scale} / {angle}");
+        }
+    }
 }

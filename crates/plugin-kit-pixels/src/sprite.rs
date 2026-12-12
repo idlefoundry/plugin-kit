@@ -224,25 +224,37 @@ impl SpriteCell {
             return;
         };
 
-        // 1×1 single-pixel cell fast path: no bilinear neighbour.
+        let (sin, cos) = angle_rad.sin_cos();
         if self.width == 1 || self.height == 1 {
-            let w00 = self.pixels[0];
-            if w00 >> 24 == 0 {
-                return;
-            }
+            // Inverse-map pixel centres into the half-open cell. Only the long
+            // axis needs interpolation. For a single texel both taps coincide.
+            let (w, h) = (self.width as f32, self.height as f32);
+            let last = self.pixels.len() - 1;
             let stride = dst.width() as usize;
             let pixels = dst.data_mut().as_chunks_mut::<4>().0;
-            for j in r.top..r.bottom {
-                let start = j as usize * stride + r.left as usize;
-                let end = j as usize * stride + r.right as usize;
-                for px in &mut pixels[start..end] {
-                    stamp_px(px, w00, w00, w00, w00, 0, 0);
+            for y in r.top..r.bottom {
+                let dy = y as f32 + 0.5 - cy;
+                let row = y as usize * stride;
+                let out = &mut pixels[row + r.left as usize..row + r.right as usize];
+                for (i, px) in out.iter_mut().enumerate() {
+                    let dx = (r.left as usize + i) as f32 + 0.5 - cx;
+                    let u = (cos * dx + sin * dy) / scale + w * 0.5;
+                    let v = (cos * dy - sin * dx) / scale + h * 0.5;
+                    if !(0.0..w).contains(&u) || !(0.0..h).contains(&v) {
+                        continue;
+                    }
+                    let along = if self.width == 1 { v } else { u };
+                    let t = (along - 0.5).clamp(0.0, last as f32);
+                    let ix = (t as usize).min(last);
+                    let f = ((t - ix as f32) * 256.0) as u64;
+                    let a = self.pixels[ix];
+                    let b = self.pixels[(ix + 1).min(last)];
+                    stamp_px(px, a, b, a, b, f, 0);
                 }
             }
             return;
         }
 
-        let (sin, cos) = angle_rad.sin_cos();
         let a = cos * 65536.0 / scale;
         let b = sin * 65536.0 / scale;
         if !a.is_finite() || !b.is_finite() || a.abs() > 1e8 || b.abs() > 1e8 {
@@ -475,10 +487,8 @@ impl CompactLayer {
             y1 = y1.max(r.bottom);
             if nc < clips.len() {
                 clips[nc] = r;
-                nc += 1;
-            } else {
-                clips[63] = clips[63].union(r);
             }
+            nc += 1;
         }
         if nc == 0 {
             return;
@@ -501,6 +511,38 @@ impl CompactLayer {
             let y = y64 as i32;
             let run_left = i64::from(run.left) + i64::from(at.0);
             let run_right = run_left + i64::from(run.len);
+            let mut draw = |x: i32, end: i32| {
+                let n = (end - x) as usize;
+                let si = run.offset + (i64::from(x) - run_left) as usize;
+                let di = y as usize * dst_w + x as usize;
+                let src = &self.pixels[si..si + n];
+                let out = &mut dst_pixels[di..di + n];
+                if run.opaque {
+                    out.copy_from_slice(src);
+                } else {
+                    blend_compact_row(out, src);
+                }
+            };
+            if nc > clips.len() {
+                // Find the next covered interval directly. Advance past every
+                // blended pixel even when the rectangles overlap or are unsorted.
+                let mut x = run_left.max(i64::from(frame_box.left)) as i32;
+                let end = run_right.min(i64::from(frame_box.right)) as i32;
+                while x < end {
+                    let Some(r) = damage
+                        .rects()
+                        .iter()
+                        .filter(|c| c.top <= y && y < c.bottom && c.right > x && c.left < end)
+                        .min_by_key(|c| c.left)
+                    else {
+                        break;
+                    };
+                    let right = r.right.min(end);
+                    draw(x.max(r.left), right);
+                    x = right;
+                }
+                continue;
+            }
             let mut ni = 0usize;
             for c in &clips[..nc] {
                 if c.top <= y && y < c.bottom {
@@ -512,9 +554,6 @@ impl CompactLayer {
                     }
                 }
             }
-            if ni == 0 {
-                continue;
-            }
             if ni > 1 {
                 ivs[..ni].sort_unstable();
             }
@@ -522,17 +561,8 @@ impl CompactLayer {
             for &(s, e) in &ivs[..ni] {
                 let x = until.max(s);
                 if x < e {
+                    draw(x, e);
                     until = e;
-                    let n = (e - x) as usize;
-                    let si = run.offset + (i64::from(x) - run_left) as usize;
-                    let di = y as usize * dst_w + x as usize;
-                    let src = &self.pixels[si..si + n];
-                    let out = &mut dst_pixels[di..di + n];
-                    if run.opaque {
-                        out.copy_from_slice(src);
-                    } else {
-                        blend_compact_row(out, src);
-                    }
                 }
             }
         }

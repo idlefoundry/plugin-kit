@@ -10,7 +10,9 @@ use crate::{
     tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Transform},
 };
 
-const MAX_STACK_EDGES: usize = 64;
+// Two sides plus four quarter-circle conics, each split into up to 16
+// quadratics and one extra edge at a vertical extremum (70 in total).
+const MAX_STACK_EDGES: usize = 96;
 const TILE_W: usize = 512;
 const AA_SHIFT: i32 = 2;
 /// Maximum coordinate magnitude safely representable in 24.6 fixed-point without overflow.
@@ -188,9 +190,7 @@ fn push_mono_quad(
     n: &mut usize,
 ) {
     let mut push = |a, b, c| {
-        if *n < edges.len()
-            && let Some(e) = StackEdge::new_quad(a, b, c, shift)
-        {
+        if let Some(e) = StackEdge::new_quad(a, b, c, shift) {
             edges[*n] = e;
             *n += 1;
         }
@@ -588,7 +588,7 @@ pub fn fill_rrect_clipped(
 }
 
 /// Fill a closed polygon with winding rule and 4×4 AA. Zero heap allocations for polygons
-/// with up to 64 vertices.
+/// with up to 96 vertices.
 pub fn fill_poly(dst: &mut Pixmap, pts: &[[f32; 2]], color: Color) {
     fill_poly_clipped(dst, pts, color, Rect::pixmap(dst));
 }
@@ -675,6 +675,9 @@ pub fn fill_poly_clipped(dst: &mut Pixmap, pts: &[[f32; 2]], color: Color, clip:
 }
 
 /// Stroke a line segment with round end-caps and 4×4 AA, zero heap allocations.
+///
+/// Widths at or below one pixel use the geometric stroke outline. In this range
+/// `tiny-skia` may attenuate a hairline instead, producing different coverage.
 pub fn stroke_round_line(dst: &mut Pixmap, a: [f32; 2], b: [f32; 2], width: f32, color: Color) {
     stroke_round_line_clipped(dst, a, b, width, color, Rect::pixmap(dst));
 }

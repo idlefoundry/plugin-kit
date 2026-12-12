@@ -17,9 +17,10 @@ use plugin_kit_pixels::{
 struct CountingAlloc;
 
 static ALLOCS: AtomicUsize = AtomicUsize::new(0);
+static REALLOCS: AtomicUsize = AtomicUsize::new(0);
 static DEALLOCS: AtomicUsize = AtomicUsize::new(0);
 thread_local! {
-    static ARMED: Cell<bool> = const { Cell::new(false) };
+    static ARMED: Cell<bool> = Cell::default();
 }
 
 // SAFETY: forwards directly to the system allocator; only counts while this thread is armed.
@@ -30,6 +31,14 @@ unsafe impl GlobalAlloc for CountingAlloc {
         }
         // SAFETY: caller's layout contract passed through unchanged.
         unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        if ARMED.try_with(Cell::get).unwrap_or(false) {
+            REALLOCS.fetch_add(1, Ordering::SeqCst);
+        }
+        // SAFETY: forward the caller's original allocation, layout and new size unchanged.
+        unsafe { System.realloc(ptr, layout, new_size) }
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
@@ -44,14 +53,16 @@ unsafe impl GlobalAlloc for CountingAlloc {
 #[global_allocator]
 static GLOBAL: CountingAlloc = CountingAlloc;
 
-fn count_allocs(f: impl FnOnce()) -> (usize, usize) {
+fn count_allocs(f: impl FnOnce()) -> (usize, usize, usize) {
     ALLOCS.store(0, Ordering::SeqCst);
+    REALLOCS.store(0, Ordering::SeqCst);
     DEALLOCS.store(0, Ordering::SeqCst);
     ARMED.with(|a| a.set(true));
     f();
     ARMED.with(|a| a.set(false));
     (
         ALLOCS.load(Ordering::SeqCst),
+        REALLOCS.load(Ordering::SeqCst),
         DEALLOCS.load(Ordering::SeqCst),
     )
 }
@@ -59,13 +70,15 @@ fn count_allocs(f: impl FnOnce()) -> (usize, usize) {
 #[test]
 fn all_hot_frame_paths_perform_zero_heap_allocations_with_verified_negative_control() {
     // 1. Verified negative control: confirm the counting allocator observes real allocations.
-    let (neg_allocs, neg_deallocs) = count_allocs(|| {
-        let v = std::hint::black_box(vec![42u8; 256]);
+    let (neg_allocs, neg_reallocs, neg_deallocs) = count_allocs(|| {
+        let mut v = std::hint::black_box(vec![42u8; 256]);
+        v.reserve(256);
+        std::hint::black_box(&v);
         drop(v);
     });
     assert!(
-        neg_allocs >= 1 && neg_deallocs >= 1,
-        "negative control failed: allocs={neg_allocs}, deallocs={neg_deallocs}"
+        neg_allocs >= 1 && neg_reallocs >= 1 && neg_deallocs >= 1,
+        "negative control failed: allocs={neg_allocs}, reallocs={neg_reallocs}, deallocs={neg_deallocs}"
     );
 
     // 2. Setup buffers once (outside frame loop).
@@ -91,6 +104,17 @@ fn all_hot_frame_paths_perform_zero_heap_allocations_with_verified_negative_cont
     dmg.reserve(16);
     dmg.add(Rect::new(40, 20, 320, 210));
     dmg.add(Rect::new(1000, 10, 2800, 200)); // crosses 512px horizontal tiles
+    let many = [70, 80, 100].map(|count| {
+        let mut damage = Damage::new();
+        for i in 0..count {
+            // All clips intersect the same translucent run.
+            damage.add(Rect::new(30 + i, 80, 32 + i, 81));
+        }
+        damage
+    });
+    let mut strip = Pixmap::new(1, 32).expect("strip");
+    strip.fill(Color::WHITE);
+    let strip = SpriteCell::from_pixmap(&strip);
     let mut dmg_scratch = Damage::new();
     dmg_scratch.reserve(16);
     let mut out_rects: Vec<Rect> = Vec::with_capacity(16);
@@ -108,8 +132,8 @@ fn all_hot_frame_paths_perform_zero_heap_allocations_with_verified_negative_cont
 
     let full = Rect::new(0, 0, 3840, 256);
 
-    // 3. Measure every hot frame operation — MUST be strictly (0, 0)!
-    let (a, d) = count_allocs(|| {
+    // 3. Measure allocations, reallocations and frees together.
+    let counts = count_allocs(|| {
         copy(&mut frame, &bg, (0, 0), full);
         over(&mut frame, &sprite_px, (120, 40), full);
         sparse.over(&mut frame, (360, 40), full);
@@ -117,6 +141,10 @@ fn all_hot_frame_paths_perform_zero_heap_allocations_with_verified_negative_cont
         cell.stamp(&mut frame, [920.0, 128.0], 0.9, 0.65, full);
         compact.over(&mut frame, (1120, 40), full);
         compact.over_damage(&mut frame, (1320, 40), &dmg);
+        for damage in &many {
+            compact.over_damage(&mut frame, (0, 0), damage);
+        }
+        strip.stamp(&mut frame, [80.0, 90.0], 2.5, 0.71, full);
 
         // Stack AA rasterizer (narrow + full 4K width!).
         raster::fill_rect_clipped(
@@ -152,6 +180,13 @@ fn all_hot_frame_paths_perform_zero_heap_allocations_with_verified_negative_cont
             Color::from_rgba8(255, 110, 40, 220),
             full,
         );
+        raster::stroke_round_line(
+            &mut frame,
+            [640.0, 50.0],
+            [1260.0, 210.0],
+            1000.0,
+            Color::WHITE,
+        );
         raster::fill_circle_clipped(
             &mut frame,
             1500.0,
@@ -186,9 +221,5 @@ fn all_hot_frame_paths_perform_zero_heap_allocations_with_verified_negative_cont
         .expect("convert_region_scaled_into");
     });
 
-    assert_eq!(
-        (a, d),
-        (0, 0),
-        "hot frame paths must perform 0 allocs and 0 deallocs (got allocs={a}, deallocs={d})"
-    );
+    assert_eq!(counts, (0, 0, 0), "frame allocs, reallocs, deallocs");
 }

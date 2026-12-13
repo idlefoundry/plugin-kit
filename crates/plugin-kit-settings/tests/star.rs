@@ -3,6 +3,28 @@ use std::fs;
 use std::sync::Barrier;
 
 #[test]
+fn rechecking_a_dismissal_reads_the_latest_choice_without_writing() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = Settings::at(dir.path().join("settings.toml"));
+    let second = first.clone();
+    assert!(second.is_star_prompt_dismissed());
+    assert!(!first.path().exists());
+    first.record_open().unwrap();
+    let before = fs::read(first.path()).unwrap();
+    assert!(!second.is_star_prompt_dismissed());
+    assert_eq!(fs::read(first.path()).unwrap(), before);
+    first.dismiss_star_prompt().unwrap();
+    assert!(second.is_star_prompt_dismissed());
+
+    for text in ["not [toml", "format = 2", "star_prompt_dismissed = 'false'"] {
+        fs::write(first.path(), text).unwrap();
+        assert!(second.is_star_prompt_dismissed());
+        assert_eq!(fs::read_to_string(first.path()).unwrap(), text);
+    }
+    assert!(Settings::at(dir.path()).is_star_prompt_dismissed());
+}
+
+#[test]
 fn each_action_changes_only_its_own_key() {
     let dir = tempfile::tempdir().unwrap();
     let settings = Settings::at(dir.path().join("settings.toml"));

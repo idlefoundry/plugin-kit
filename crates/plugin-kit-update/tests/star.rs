@@ -118,11 +118,18 @@ fn input_restarts_the_clock_and_an_overlay_prevents_a_flash() {
     prompt.press_star(input + IDLE);
     assert_eq!(prompt.scene(), Scene::Hidden);
     prompt.set_blocked(false);
-    prompt.tick(input + IDLE);
+    let closed = input + IDLE * 3;
+    prompt.tick(closed);
+    assert_eq!(prompt.scene(), Scene::Hidden);
+    prompt.set_blocked(false);
+    prompt.tick(closed + IDLE - FRAME);
+    assert_eq!(prompt.scene(), Scene::Hidden);
+    prompt.set_blocked(false);
+    prompt.tick(closed + IDLE);
     assert!(matches!(prompt.scene(), Scene::Prompt { .. }));
     prompt.set_blocked(true);
     assert_eq!(prompt.scene(), Scene::Hidden);
-    prompt.press_star(input + IDLE);
+    prompt.press_star(closed + IDLE);
 }
 
 /// Check both ordering and the exact argument at the point the command starts.
@@ -162,6 +169,41 @@ fn stays_hidden(mut prompt: StarPrompt, now: Instant) {
     prompt.press_dismiss();
     assert_eq!(prompt.scene(), Scene::Hidden);
     assert!(opened().is_empty());
+}
+
+#[test]
+fn a_second_editor_checks_for_dismissal_only_when_ready_to_show() {
+    let (mut first, now, saved) = asking(|| panic!("unexpected command"));
+    let checked = Rc::new(Cell::new(false));
+    let check = checked.clone();
+    let mut second = quiet(config(), 6, saved.get(), now).with_dismissal_check(move || {
+        check.set(true);
+        saved.get()
+    });
+    second.tick(now + IDLE - FRAME);
+    assert!(!checked.get());
+    first.press_dismiss();
+    second.tick(now + IDLE);
+    assert!(checked.get());
+    stays_hidden(second, now + IDLE);
+}
+
+#[test]
+fn escape_only_closes_visible_prompts_and_thanks() {
+    let (mut prompt, now, saved) = asking(|| finished(true));
+    prompt.set_blocked(true);
+    prompt.press_dismiss();
+    assert!(!saved.get());
+    prompt.set_blocked(false);
+    assert!(matches!(prompt.scene(), Scene::Prompt { .. }));
+    prompt.press_star(now);
+    prompt.tick(now + FRAME);
+    prompt.set_blocked(true);
+    prompt.press_dismiss();
+    prompt.set_blocked(false);
+    assert!(matches!(prompt.scene(), Scene::Thanks { .. }));
+    prompt.press_dismiss();
+    stays_hidden(prompt, now + FRAME);
 }
 
 #[test]
@@ -293,13 +335,12 @@ fn hold_the_pipe() {
 }
 
 #[test]
-fn timeout_escape_and_editor_close_all_end_the_running_command() {
+fn only_timeout_and_editor_close_end_the_running_command() {
     enum End {
         Timeout,
-        Escape,
         Close,
     }
-    for end in [End::Timeout, End::Escape, End::Close] {
+    for end in [End::Timeout, End::Close] {
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "hold_the_pipe", "--nocapture"])
             .env("PLUGIN_KIT_HOLD_PIPE", "1")
@@ -317,6 +358,12 @@ fn timeout_escape_and_editor_close_all_end_the_running_command() {
         let (mut prompt, now, saved) = asking(move || Ok(child.take().unwrap()));
         prompt.press_star(now);
         assert!(saved.get());
+        prompt.set_blocked(true);
+        prompt.press_dismiss();
+        prompt.tick(now + FRAME);
+        prompt.set_blocked(false);
+        assert!(matches!(prompt.scene(), Scene::Starring { .. }));
+        prompt.press_dismiss();
         let timeout = now + Duration::from_secs(10);
         prompt.tick(timeout - FRAME);
         assert!(matches!(prompt.scene(), Scene::Starring { .. }));
@@ -326,10 +373,6 @@ fn timeout_escape_and_editor_close_all_end_the_running_command() {
             End::Timeout => {
                 prompt.tick(timeout);
                 assert_eq!(opened(), [URL]);
-                stays_hidden(prompt, timeout);
-            }
-            End::Escape => {
-                prompt.press_dismiss();
                 stays_hidden(prompt, timeout);
             }
             End::Close => drop(prompt),

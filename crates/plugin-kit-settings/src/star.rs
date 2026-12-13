@@ -1,6 +1,6 @@
 //! The editor open count and the user's choice live in the plug-in's settings.
 
-use super::{FORMAT, Settings, check_format};
+use super::{FORMAT, Settings, Table, check_format};
 use toml_edit::Document;
 
 const OPENS: &str = "star_prompt_opens";
@@ -37,6 +37,15 @@ impl Settings {
         .ok()
     }
 
+    /// Recheck just before showing, without counting another open or taking
+    /// the writer lock. A missing, unreadable or invalid file suppresses the prompt.
+    pub fn is_star_prompt_dismissed(&self) -> bool {
+        let Ok(Some(table)) = self.read() else {
+            return true;
+        };
+        check_format(&table).is_err() || dismissed(&table).unwrap_or(true)
+    }
+
     /// Save either button's dismissal under the settings lock. A concurrent
     /// editor counting opens never writes this key.
     pub fn dismiss_star_prompt(&self) -> Result<(), String> {
@@ -71,7 +80,7 @@ impl Settings {
     }
 }
 
-fn dismissed(doc: &Document<&str>) -> Result<bool, String> {
+fn dismissed(doc: &Table) -> Result<bool, String> {
     match doc.get(DISMISSED) {
         None => Ok(false),
         Some(item) => item

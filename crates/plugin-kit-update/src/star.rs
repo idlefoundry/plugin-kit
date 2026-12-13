@@ -4,7 +4,8 @@
 //!
 //! On editor open, pass `opens` and `dismissed` from
 //! `plugin_kit_settings::Settings::record_open` to [`StarPrompt::new`].
-//! Skip the prompt on `None`. Both buttons and Escape call the same callback
+//! Skip the prompt on `None`. Use [`StarPrompt::with_dismissal_check`] to
+//! notice a dismissal in another editor. Both buttons and Escape call the same callback
 //! to save `Settings::dismiss_star_prompt`. Keep all of this off the audio thread.
 //!
 //! By default the fifth open qualifies after 30 seconds of idle time. A press
@@ -55,8 +56,33 @@ pub fn repo_slug(url: &str) -> Option<&str> {
     (valid(owner) && valid(repo)).then_some(slug)
 }
 
-fn star_command(slug: &str) -> Command {
-    let mut command = Command::new("gh");
+// Editors launched from Finder may lack Homebrew's bin directory on PATH.
+#[cfg(any(target_os = "macos", test))]
+const HOMEBREW_GH: &[&str] = &["/opt/homebrew/bin/gh", "/usr/local/bin/gh"];
+
+fn start_star(slug: &str) -> io::Result<Child> {
+    #[cfg(target_os = "macos")]
+    let fallbacks = HOMEBREW_GH;
+    #[cfg(not(target_os = "macos"))]
+    let fallbacks = &[];
+    try_gh(fallbacks, |program| {
+        super::spawn_without_console(&mut star_command(program, slug))
+    })
+}
+
+fn try_gh<T>(fallbacks: &[&str], mut spawn: impl FnMut(&str) -> io::Result<T>) -> io::Result<T> {
+    let mut result = spawn("gh");
+    for program in fallbacks {
+        if !matches!(&result, Err(e) if e.kind() == io::ErrorKind::NotFound) {
+            break;
+        }
+        result = spawn(program);
+    }
+    result
+}
+
+fn star_command(program: &str, slug: &str) -> Command {
+    let mut command = Command::new(program);
     command
         .args(["api", "-X", "PUT"])
         .arg(format!("user/starred/{slug}"))
@@ -94,7 +120,7 @@ enum State {
     Hidden,
     Waiting {
         slug: &'static str,
-        since: Instant,
+        since: Option<Instant>,
     },
     Prompt(&'static str),
     Starring {
@@ -112,6 +138,7 @@ pub struct StarPrompt {
     config: StarConfig,
     state: State,
     blocked: bool,
+    is_dismissed: Option<Box<dyn FnOnce() -> bool>>,
     dismiss: Option<Box<dyn FnOnce()>>,
     star_cli: Start<Child>,
     open_browser: Start<Option<Child>>,
@@ -144,7 +171,7 @@ impl StarPrompt {
             dismissed,
             now,
             dismiss,
-            |slug| super::spawn_without_console(&mut star_command(slug)),
+            start_star,
             super::browse,
         )
     }
@@ -161,15 +188,17 @@ impl StarPrompt {
         open_browser: impl FnMut(&str) -> io::Result<Option<Child>> + 'static,
     ) -> Self {
         let state = match config.repository.and_then(repo_slug) {
-            Some(slug) if !dismissed && opens >= config.opens_before_asking => {
-                State::Waiting { slug, since: now }
-            }
+            Some(slug) if !dismissed && opens >= config.opens_before_asking => State::Waiting {
+                slug,
+                since: Some(now),
+            },
             _ => State::Hidden,
         };
         Self {
             config,
             state,
             blocked: false,
+            is_dismissed: None,
             dismiss: Some(Box::new(dismiss)),
             star_cli: Box::new(star_cli),
             open_browser: Box::new(open_browser),
@@ -177,15 +206,30 @@ impl StarPrompt {
         }
     }
 
+    /// Check once, just before showing. Return true to keep this editor hidden
+    /// if another instance has already saved a dismissal.
+    #[must_use]
+    pub fn with_dismissal_check(mut self, is_dismissed: impl FnOnce() -> bool + 'static) -> Self {
+        self.is_dismissed = Some(Box::new(is_dismissed));
+        self
+    }
+
     /// Pointer, key or wheel input restarts the wait before the first showing.
     pub fn record_activity(&mut self, now: Instant) {
         if let State::Waiting { since, .. } = &mut self.state {
-            *since = now;
+            *since = Some(now);
         }
     }
 
     /// Set before ticking while What's New, a drawer or a browser has the editor.
+    /// The first unblocked tick starts a fresh idle interval.
     pub fn set_blocked(&mut self, blocked: bool) {
+        if self.blocked
+            && !blocked
+            && let State::Waiting { since, .. } = &mut self.state
+        {
+            *since = None;
+        }
         self.blocked = blocked;
     }
 
@@ -210,9 +254,9 @@ impl StarPrompt {
         }
     }
 
-    /// Dismiss or Escape. Cancelling a pending command never opens a page.
+    /// Dismiss or Escape only closes a visible prompt or thank-you message.
     pub fn press_dismiss(&mut self) {
-        if matches!(self.state, State::Hidden | State::Waiting { .. }) {
+        if self.blocked || !matches!(self.state, State::Prompt(_) | State::Thanks(_)) {
             return;
         }
         self.save_dismissal();
@@ -247,11 +291,15 @@ impl StarPrompt {
             self.opener = None;
         }
         match &mut self.state {
-            State::Waiting { slug, since }
-                if !self.blocked
-                    && now.duration_since(*since) >= self.config.idle_before_showing =>
-            {
-                self.state = State::Prompt(slug);
+            State::Waiting { slug, since } if !self.blocked => {
+                if now.duration_since(*since.get_or_insert(now)) >= self.config.idle_before_showing
+                {
+                    self.state = if self.is_dismissed.take().is_some_and(|check| check()) {
+                        State::Hidden
+                    } else {
+                        State::Prompt(slug)
+                    };
+                }
             }
             State::Starring { slug, child, began } => match child.try_wait() {
                 Ok(None) if now.duration_since(*began) < self.config.cli_timeout => {}
@@ -304,8 +352,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn macos_tries_homebrew_in_order_only_for_missing_commands() {
+        let candidates = ["gh", "/opt/homebrew/bin/gh", "/usr/local/bin/gh"];
+        for available in candidates {
+            let mut tried = Vec::new();
+            let result = try_gh(HOMEBREW_GH, |program| {
+                tried.push(program.to_owned());
+                if program == available {
+                    Ok(())
+                } else {
+                    Err(io::ErrorKind::NotFound.into())
+                }
+            });
+            assert!(result.is_ok());
+            assert_eq!(tried, &candidates[..tried.len()]);
+            assert_eq!(tried.last().expect("attempt"), available);
+        }
+
+        for (error, attempts) in [
+            (io::ErrorKind::NotFound, 3),
+            (io::ErrorKind::PermissionDenied, 1),
+        ] {
+            let mut tried = Vec::new();
+            let result = try_gh(HOMEBREW_GH, |program| {
+                tried.push(program.to_owned());
+                Err::<(), _>(error.into())
+            });
+            assert_eq!(result.expect_err("spawn failed").kind(), error);
+            assert_eq!(tried, &candidates[..attempts]);
+        }
+    }
+
+    #[test]
     fn the_command_stars_only_the_named_repository() {
-        let command = star_command("owner/repo");
+        let command = star_command("gh", "owner/repo");
         assert_eq!(command.get_program(), "gh");
         assert_eq!(
             command.get_args().collect::<Vec<_>>(),

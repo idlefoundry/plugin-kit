@@ -15,6 +15,8 @@
 //! every installed copy), its version and its repository on GitHub. What the drawer shows is a
 //! [`Scene`]; the plug-in draws it.
 
+pub mod star;
+
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::PathBuf;
@@ -196,6 +198,11 @@ pub fn curl(app: &App, out: File) -> io::Result<Child> {
     .stdin(Stdio::null())
     .stdout(out)
     .stderr(Stdio::null());
+    spawn_without_console(&mut c)
+}
+
+/// Run a command without flashing a console over the editor.
+fn spawn_without_console(c: &mut Command) -> io::Result<Child> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -334,13 +341,18 @@ impl Check {
     }
 }
 
+/// End a command owned by the editor and reap it before the plug-in can unload.
+fn end_command(child: &mut Child) {
+    if matches!(child.try_wait(), Ok(None)) {
+        let _ = child.kill();
+    }
+    let _ = child.wait();
+}
+
 impl Drop for Check {
     /// curl ended if it still runs, and its file removed.
     fn drop(&mut self) {
-        if matches!(self.curl.try_wait(), Ok(None)) {
-            let _ = self.curl.kill();
-        }
-        let _ = self.curl.wait();
+        end_command(&mut self.curl);
         let _ = std::fs::remove_file(&self.file);
     }
 }

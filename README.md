@@ -67,6 +67,40 @@ archives third-party notices and attributions as required by their licences.
 Tests that need ngspice skip without it unless `REQUIRE_NGSPICE` is set; `NGSPICE` names the
 binary when it is not found by itself (`crates/plugin-kit-spice`).
 
+## Asking for a GitHub star
+
+The editor can opt in with a `StarConfig` naming the plug-in and its public GitHub
+repository. Leave `repository` at its default of `None` to disable the prompt.
+Create one prompt per editor, off the audio thread. Skip it if the settings
+cannot be read or the open cannot be saved.
+
+```rust
+use plugin_kit_settings::Settings;
+use plugin_kit_update::star::{StarConfig, StarPrompt, repo_slug};
+use std::time::Instant;
+
+fn on_open(settings: Settings, config: StarConfig, now: Instant) -> Option<StarPrompt> {
+    repo_slug(config.repository?)?;
+    let record = settings.record_open()?;
+    let check = settings.clone();
+    let prompt = StarPrompt::new(config, record.opens, record.dismissed, now, move || {
+        let _ = settings.dismiss_star_prompt();
+    });
+    Some(prompt.with_dismissal_check(move || check.is_star_prompt_dismissed()))
+}
+```
+
+Call `record_activity(now)` for pointer, key and wheel input. Before each
+`tick(now)`, call `set_blocked` with whether another view like What's New is
+open. Closing that view restarts the idle wait. Just before showing, the
+example checks for a dismissal saved by another editor.
+
+Draw `scene()` and route Star on GitHub to `press_star(now)`, Dismiss
+and Escape to `press_dismiss()`. Dismiss and Escape only close a visible
+prompt or thank-you message. Only Star on GitHub starts a command. It asks
+the GitHub CLI to star the repository and opens the page in the browser if
+that fails. Either button saves the dismissal.
+
 ## Changing it
 
 A fix to anything here is made here, never in a plug-in's copy, then each plug-in moves its

@@ -68,6 +68,57 @@ fn an_rc_low_pass_steps_exactly() {
 }
 
 #[test]
+fn non_finite_rc_inputs_are_silence() {
+    let parts = [
+        part("R1", Kind::R(1e3), &["@in", "out"]),
+        part("C1", Kind::C(1e-6), &["out", "0"]),
+    ];
+    let net = Net::build(&parts, &opts(&["in"]), &Circuit::default());
+    let u0 = [1.0, 0.0];
+    let op = operating_point(&net, &u0).expect("operating point");
+    let sys = System::new(&net, &op, &u0, &["t_out"]);
+    let modal = Modal::new(&sys);
+    let h = 1.0 / 48_000.0;
+
+    for split in [false, true] {
+        let make_live = || Live::new(&sys, &modal, h, 1, &[], &[1]);
+        let mut live = make_live();
+        let mut live_reference = make_live();
+        let probe = live.probe_at(0);
+        let mut stepper = Stepper::new(&sys, Modal::new(&sys), h);
+        let mut stepper_reference = Stepper::new(&sys, Modal::new(&sys), h);
+        for (n, sample) in [
+            0.5,
+            f64::NAN,
+            0.25,
+            f64::INFINITY,
+            -0.25,
+            f64::NEG_INFINITY,
+            0.5,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let reference = if n % 2 == 0 { sample } else { 0.0 };
+            if split {
+                live.edge(1, 0.5, sample);
+                live_reference.edge(1, 0.5, reference);
+            }
+            live.step(&[1.0, sample]);
+            live_reference.step(&[1.0, reference]);
+            assert_eq!(
+                live.y[probe], live_reference.y[probe],
+                "Live sample {n}, edge {split}"
+            );
+
+            stepper.step(&[1.0, sample]);
+            stepper_reference.step(&[1.0, reference]);
+            assert_eq!(stepper.y, stepper_reference.y, "Stepper sample {n}");
+        }
+    }
+}
+
+#[test]
 fn a_junction_to_a_negative_rail_starts_as_ngspice_starts_it() {
     // A diode from a node to a -15 V rail, the node held up by a resistor to ground: from 0 V
     // the junction starts 15 V forward. Started at the nodes, Newton comes down one thermal

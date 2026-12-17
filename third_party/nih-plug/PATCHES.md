@@ -2,10 +2,17 @@
 
 The `nih_plug` crate and its derive macros from
 [robbert-vdh/nih-plug](https://github.com/robbert-vdh/nih-plug) at commit
-`de421011f41a6d10fc8c7a6084e4f4dee0143683` (ISC, `LICENSE`; its VST3 bindings are
-GPL-3.0). The manifest's `[workspace]` and `[profile]` tables are removed, and two of
-upstream's own compiler warnings are allowed. The examples, the GUI adapters and the other
-plug-ins are left out.
+`de421011f41a6d10fc8c7a6084e4f4dee0143683` (ISC, `LICENSE`). The manifest's `[workspace]`
+and `[profile]` tables are removed, and two of upstream's own compiler warnings are allowed.
+The examples, the GUI adapters and the other plug-ins are left out.
+
+**No VST3 wrapper, and none of its GPL-3.0 bindings (change 25).** Upstream's VST3 wrapper
+is built on `vst3-sys`, which is licensed under GPL-3.0. This copy has neither: the `vst3`
+feature, the dependency and `src/wrapper/vst3` are removed, so nothing that takes this crate,
+with whatever features, takes GPL-3.0 code. Changes 3, 4, 7, 14, 15, 17 and 19 below, and
+the VST3 halves of 5, 10 and 12, were made to that wrapper; they stay here as the record of
+what it needed, for anyone who restores it from upstream. `README.md` is upstream's, and
+its licensing section still describes the wrapper.
 
 **Detached offline rendering (change 23).** Use `util::with_flush_to_zero`
 to render without a host. The wrapper consumes the result inside the guard
@@ -300,7 +307,8 @@ a number of their own there (`docs/decisions.md` K-CA72-0.2.8):
     inside, nested too, and the thread's mode as it was outside).
 
 To move to a newer upstream commit, copy its `Cargo.toml`, `LICENSE`, `README.md`, `src`
-and `nih_plug_derive` here and apply the twenty-three changes again, unless upstream has fixed them.
+and `nih_plug_derive` here and apply the changes again, unless upstream has fixed them
+(change 25 first: the VST3 wrapper and its feature are not to come back with the copy).
 Then update the commit above, and `nih_plug_xtask`'s `rev` in each plug-in's workspace `Cargo.toml`.
 
 24. **An application can act as its window begins to close.** The production standalone
@@ -309,3 +317,21 @@ Then update the commit above, and `nih_plug_xtask`'s `rev` in each plug-in's wor
     This ports CA-72 commit 5fbc5da (R-QUIT-NAP): an instrument uses it to lift macOS App Nap
     while it saves and shuts down. The framework itself makes no App Nap request.
     `closing_calls_the_first_registered_hook_exactly_once` covers registration and repetition.
+
+25. **The VST3 wrapper and its GPL-3.0 bindings are removed.** Upstream's `vst3` feature, on
+    by default, builds `src/wrapper/vst3` on `vst3-sys`, bindings licensed under GPL-3.0: a
+    crate that took `nih_plug` with its default features linked GPL-3.0 code, and the optional
+    dependency stood in the `Cargo.lock` of everything that took this crate at all. Removed:
+    the `vst3` feature and the `vst3-sys` dependency (`default` is now empty),
+    `src/wrapper/vst3.rs` and `src/wrapper/vst3/`, `src/plugin/vst3.rs` (`Vst3Plugin`), and
+    the prelude's `nih_export_vst3!`, `Vst3Plugin` and `Vst3SubCategory`. The kit's test that
+    drove the wrapper as a host does (`crates/plugin-kit-learn/tests/vst3_host.rs`) went with
+    it, with its `legacy-vst3-host-test` feature, and so did the wrapper's own
+    `note_expressions` test. A plug-in's VST3 is built around its CLAP by clap-wrapper
+    (`../clap-wrapper`), which needs none of this.
+
+    What the wrapper alone used stays, so that an editor written against it still builds, but
+    nothing here calls it now: `PluginApi::Vst3`, `Editor::on_host_key()` and `HostKey`
+    (change 15), `Editor::resize_request()` and `resize_result()` and
+    `GuiContext::resize_response_will_follow()`, which every remaining wrapper answers `false`
+    (change 17), and `NoteEvent::subtract_timing`.

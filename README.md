@@ -34,7 +34,7 @@ move onto it one at a time; until one has, it keeps its own copies.
 | `crates/plugin-kit-agent` | Agents operate a standalone instrument through MCP: a stdio bridge an agent's client starts, a local socket (owner-only, no TCP) the application opens only when the player allows it, discovery of running instances, and an inbox answered on the window thread; the instrument supplies its name and its tools (K-AGENT) |
 | `crates/plugin-kit-circuit` | A transcribed circuit in real time: an instrument's typed parts and device cards as node equations, the operating point (SPICE's junction limiting, source and gmin stepping), the state space with its exact modal steps and its reduction by balanced truncation, and a stepper that solves each device by ngspice's equations (Gummel-Poon, diode, JFET, MOS level 1, op-amp and other behavioural models) each step; a decimator for a model run at twice the rate (the TR-808's engine's foundation, K-CIRCUIT) |
 | `crates/plugin-kit-queue` | Packed atomic event/frame queues with one-attempt operations: no unsafe code, allocation, retry loop or dependency on an audio backend |
-| `third_party/nih-plug` | The plug-in framework, at upstream's commit with twenty-four changes (`PATCHES.md`) |
+| `third_party/nih-plug` | The plug-in framework, at upstream's commit with twenty-five changes, its VST3 wrapper and GPL-3.0 bindings removed (`PATCHES.md`) |
 | `third_party/baseview` | The editor's and the standalones' windows, with six changes for Windows, four for macOS and four for Linux (`PATCHES.md`) |
 | `third_party/softbuffer` | The editor's pixels, at the 0.4.8 release with two changes for macOS: for hosts that load several plug-ins into one process, and the frame kept and shown in tiles, only where it changed (`PATCHES.md`) |
 | `third_party/clap-wrapper`, `clap`, `AudioUnitSDK` | The Audio Unit, built from a plug-in's CLAP (`clap-wrapper/PATCHES.md`, `VENDORED.md`) |
@@ -118,8 +118,8 @@ The vendored crates are not members of this workspace; the plug-ins build and te
 
 ## Credits and licences
 
-- nih-plug, by Robbert van der Helm (ISC; default-features disabled so its optional GPL-3.0
-  VST3 bindings are not built).
+- nih-plug, by Robbert van der Helm (ISC; this copy has no VST3 wrapper, so it takes none of
+  the GPL-3.0 VST3 bindings upstream's does).
 - baseview, by the RustAudio contributors (MIT or Apache-2.0).
 - softbuffer, by the rust-windowing contributors (MIT or Apache-2.0).
 - clap-wrapper, by the Free Audio contributors (MIT); the CLAP headers (MIT); Apple's

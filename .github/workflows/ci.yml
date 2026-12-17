@@ -1,8 +1,8 @@
 # On macOS, Windows and Linux: formatting, clippy and the kit's tests, on Linux with ngspice 47
 # required (built from its source release, checked and cached), so that the ngspice runner's
 # tests run rather than skip. The vendored crates (third_party/) are built by the plug-ins that
-# take them, not here (docs/decisions.md K1), but for nih-plug's core, which plugin-kit-learn
-# builds (K3); their own tests of the kit's changes run here (K-CA72-0.2.8): baseview's window
+# take them, not here, but for nih-plug's core, which plugin-kit-learn
+# builds; their own tests of the kit's changes run here: baseview's window
 # tests (on Linux one under Xvfb), nih-plug's of its wrappers and standalone adapter, and
 # clap-wrapper's of its proxy's host capability.
 name: CI
@@ -100,13 +100,12 @@ jobs:
             xvfb-run -a cargo test --manifest-path third_party/baseview/Cargo.toml --test x11_expose --test x11_key_repeat -- --ignored --test-threads=1
           fi
 
-      # nih-plug's: the CLAP wrapper's host capability, VST3's note expressions, the production
-      # standalone's adapter and offline work's flush-to-zero (third_party/nih-plug/PATCHES.md,
-      # changes 18 to 23).
+      # nih-plug's: the CLAP wrapper's host capability, the production standalone's adapter and
+      # offline work's flush-to-zero (third_party/nih-plug/PATCHES.md, changes 18 and 20 to 23).
       - name: nih-plug's wrapper and standalone tests
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/plugin-kit-vendored
-        run: cargo test --manifest-path third_party/nih-plug/Cargo.toml --features vst3,standalone-production --lib -- visibility_tests note_expressions production flush_to_zero
+        run: cargo test --manifest-path third_party/nih-plug/Cargo.toml --features standalone-production --lib -- visibility_tests production flush_to_zero
 
       # clap-wrapper's: the AUv2 wrapper's host capability on the real proxy dispatcher
       # (third_party/clap-wrapper/PATCHES.md, change 7).

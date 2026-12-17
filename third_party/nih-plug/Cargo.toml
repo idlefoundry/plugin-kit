@@ -6,13 +6,16 @@ rust-version = "1.80"
 authors = ["Robbert van der Helm <mail@robbertvanderhelm.nl>"]
 license = "ISC"
 
-keywords = ["audio", "plugin", "vst", "vst3"]
+keywords = ["audio", "plugin", "clap"]
 description = "A simple but modern API-agnostic audio plugin framework"
 repository = "https://github.com/robbert-vdh/nih-plug"
 
 
 [features]
-default = ["vst3"]
+# No default features. Upstream's `vst3` feature and its VST3 wrapper are removed from this copy
+# (PATCHES.md, change 25): they need the GPL-3.0 `vst3-sys` bindings, which nothing here may
+# take, by default or otherwise.
+default = []
 
 # Enabling this feature will cause the plugin to terminate when allocations
 # occur in the processing function during debug builds. Keep in mind that panics
@@ -25,11 +28,6 @@ assert_process_allocs = ["dep:assert_no_alloc"]
 standalone = ["dep:baseview", "dep:clap", "dep:cpal", "dep:jack", "dep:midir", "dep:rtrb"]
 # Shipped app host, independent of the legacy launcher's JACK dependency.
 standalone-production = ["dep:baseview", "dep:keyboard-types", "dep:plugin-kit-standalone", "dep:rtrb"]
-# Enables the `nih_export_vst3!()` macro. Enabled by default. This feature
-# exists mostly for GPL-compliance reasons, since even if you don't use the VST3
-# wrapper you might otherwise still include a couple (unused) symbols from the
-# `vst3-sys` crate.
-vst3 = ["dep:vst3-sys"]
 # Add adapters to the Buffer object for reading the channel data to and from
 # `std::simd` vectors. Requires a nightly compiler.
 simd = []
@@ -81,9 +79,6 @@ jack = { version = "0.11.4", optional = true }
 midir = { version = "0.9.1", optional = true }
 plugin-kit-standalone = { path = "../../crates/plugin-kit-standalone", optional = true }
 rtrb = { version = "0.2.2", optional = true }
-
-# Used for the `vst3` feature
-vst3-sys = { git = "https://github.com/robbert-vdh/vst3-sys.git", branch = "fix/drop-box-from-raw", optional = true }
 
 # Used for the `zstd` feature
 zstd = { version = "0.12.3", optional = true }

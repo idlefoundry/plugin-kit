@@ -1,5 +1,5 @@
 //! The audio thread starts, joins, allocates and frees nothing, and touches no seat file,
-//! while an instance's workers come and go (K-POOL): the workers wanted and not, their count
+//! while an instance's workers come and go: the workers wanted and not, their count
 //! changed, a second instance sitting down and leaving (its share moving the first's), each
 //! block's runs shared; the helper thread starts and stops the pools. Counted by a global
 //! allocator on the audio thread, and by the pool's and the seats' own counts.

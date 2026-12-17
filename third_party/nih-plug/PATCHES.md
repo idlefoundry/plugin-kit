@@ -2,10 +2,17 @@
 
 The `nih_plug` crate and its derive macros from
 [robbert-vdh/nih-plug](https://github.com/robbert-vdh/nih-plug) at commit
-`de421011f41a6d10fc8c7a6084e4f4dee0143683` (ISC, `LICENSE`; its VST3 bindings are
-GPL-3.0). The manifest's `[workspace]` and `[profile]` tables are removed, and two of
-upstream's own compiler warnings are allowed. The examples, the GUI adapters and the other
-plug-ins are left out.
+`de421011f41a6d10fc8c7a6084e4f4dee0143683` (ISC, `LICENSE`). The manifest's `[workspace]`
+and `[profile]` tables are removed, and two of upstream's own compiler warnings are allowed.
+The examples, the GUI adapters and the other plug-ins are left out.
+
+**No VST3 wrapper, and none of its GPL-3.0 bindings (change 25).** Upstream's VST3 wrapper
+is built on `vst3-sys`, which is licensed under GPL-3.0. This copy has neither: the `vst3`
+feature, the dependency and `src/wrapper/vst3` are removed, so nothing that takes this crate,
+with whatever features, takes GPL-3.0 code. Changes 3, 4, 7, 14, 15, 17 and 19 below, and
+the VST3 halves of 5, 10 and 12, were made to that wrapper; they stay here as the record of
+what it needed, for anyone who restores it from upstream. `README.md` is upstream's, and
+its licensing section still describes the wrapper.
 
 **Detached offline rendering (change 23).** Use `util::with_flush_to_zero`
 to render without a host. The wrapper consumes the result inside the guard
@@ -124,8 +131,7 @@ host, the editor and the saved state would not see:
     crate-private.)
 
 Two more came from clap-validator's `param-fuzz-modulation` on Windows, which crashed the
-MC-79 (an access violation, sometimes a fail-fast abort) and never the CA-72 (the MC-79's
-`docs/decisions.md` R13):
+another instrument (an access violation, sometimes a fail-fast abort) and never the CA-72:
 
 12. **No background task holds an instance the host has destroyed.** The background thread
     upgrades its weak reference to the instance for as long as a task runs; the CLAP
@@ -144,7 +150,7 @@ MC-79 (an access violation, sometimes a fail-fast abort) and never the CA-72 (th
     host's call (`src/event_loop/background_thread.rs`). It now skips the task.
 
 One more came from a report: the CA-72's switches and buttons did nothing in Cubase 15 on
-Windows 11 (2026-10-07; the CA-72's `docs/decisions.md` R36, its change 12; K4 here):
+Windows 11 (2026-10-07; the CA-72's `docs/decisions.md` R36, its change 12):
 
 14. **An edit made in the editor while the host processes audio is held, not left to the
     host.** While the host was processing, `raw_set_parameter_normalized` left the value
@@ -211,8 +217,7 @@ Windows 11 (2026-10-07; the CA-72's `docs/decisions.md` R36, its change 12; K4 h
     `crates/plugin-kit-learn/tests/vst3_host.rs` answers the view's request at once both ways
     and, on Linux, delivers a refusal through the actual run-loop socket.
 
-From the CA-72's 0.2.6 to 0.2.8 (2026-10-18 and 19; the kit's `docs/decisions.md`
-K-CA72-0.2.8), its changes 15 and 16, here 18 and 19:
+From the CA-72's 0.2.6 to 0.2.8 (2026-10-18 and 19), its changes 15 and 16, here 18 and 19:
 
 18. **A remote wrapper can opt out of native-window occlusion** (the CA-72's
     R-AU-REMOTE-VISIBILITY). The additive `GuiContext::native_window_occlusion_reliable()`
@@ -239,11 +244,11 @@ K-CA72-0.2.8), its changes 15 and 16, here 18 and 19:
     fails with the two mapped as before.
 
 Three more from the CA-72's 0.2.2 to 0.2.8 that changed the production standalone (16) without
-a number of their own there (`docs/decisions.md` K-CA72-0.2.8):
+a number of their own there:
 
 20. **A standalone panic's token reaches the instrument with its block.** The kit's
     `plugin-kit-standalone` captures a tagged PANIC's token with the block's panic
-    (`AudioProcessor::panic_token`, K-PANIC-TOKEN), but this adapter dropped it, so an
+    (`AudioProcessor::panic_token`), but this adapter dropped it, so an
     instrument could not tell which of its editor's PANIC requests a block's reset answered.
     The adapter now keeps the token given for the next block and offers it, with that block's
     panic only, through the additive `ProcessContext::standalone_panic_token()` (None in every
@@ -293,14 +298,15 @@ a number of their own there (`docs/decisions.md` K-CA72-0.2.8):
     offline rendering", its R-REFERENCE-AUDIO, 2026-10-21). `util::with_flush_to_zero` runs a
     closure under the wrappers' own scoped flush-to-zero guard (`wrapper::util::ScopedFtz`,
     which `process_wrapper` takes), restoring the calling thread's mode afterwards, so that a
-    plug-in's render made with no host (an agent's, a test's) gives the samples a host's
+    plug-in's render made with no host (a tool's, a test's) gives the samples a host's
     `process` call would. It leaves out `process_wrapper`'s `assert_no_alloc`: an offline
     renderer allocates its output. The live wrappers' processing is unchanged. `src/util.rs`:
     `offline_work_is_flushed_to_zero_and_the_threads_mode_put_back` (a subnormal result flushed
     inside, nested too, and the thread's mode as it was outside).
 
 To move to a newer upstream commit, copy its `Cargo.toml`, `LICENSE`, `README.md`, `src`
-and `nih_plug_derive` here and apply the twenty-three changes again, unless upstream has fixed them.
+and `nih_plug_derive` here and apply the changes again, unless upstream has fixed them
+(change 25 first: the VST3 wrapper and its feature are not to come back with the copy).
 Then update the commit above, and `nih_plug_xtask`'s `rev` in each plug-in's workspace `Cargo.toml`.
 
 24. **An application can act as its window begins to close.** The production standalone
@@ -309,3 +315,21 @@ Then update the commit above, and `nih_plug_xtask`'s `rev` in each plug-in's wor
     This ports CA-72 commit 5fbc5da (R-QUIT-NAP): an instrument uses it to lift macOS App Nap
     while it saves and shuts down. The framework itself makes no App Nap request.
     `closing_calls_the_first_registered_hook_exactly_once` covers registration and repetition.
+
+25. **The VST3 wrapper and its GPL-3.0 bindings are removed.** Upstream's `vst3` feature, on
+    by default, builds `src/wrapper/vst3` on `vst3-sys`, bindings licensed under GPL-3.0: a
+    crate that took `nih_plug` with its default features linked GPL-3.0 code, and the optional
+    dependency stood in the `Cargo.lock` of everything that took this crate at all. Removed:
+    the `vst3` feature and the `vst3-sys` dependency (`default` is now empty),
+    `src/wrapper/vst3.rs` and `src/wrapper/vst3/`, `src/plugin/vst3.rs` (`Vst3Plugin`), and
+    the prelude's `nih_export_vst3!`, `Vst3Plugin` and `Vst3SubCategory`. The kit's test that
+    drove the wrapper as a host does (`crates/plugin-kit-learn/tests/vst3_host.rs`) went with
+    it, with its `legacy-vst3-host-test` feature, and so did the wrapper's own
+    `note_expressions` test. A plug-in's VST3 is built around its CLAP by clap-wrapper
+    (`../clap-wrapper`), which needs none of this.
+
+    What the wrapper alone used stays, so that an editor written against it still builds, but
+    nothing here calls it now: `PluginApi::Vst3`, `Editor::on_host_key()` and `HostKey`
+    (change 15), `Editor::resize_request()` and `resize_result()` and
+    `GuiContext::resize_response_will_follow()`, which every remaining wrapper answers `false`
+    (change 17), and `NoteEvent::subtract_timing`.

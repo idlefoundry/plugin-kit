@@ -2,7 +2,7 @@
 
 use crate::signature::TrustedKey;
 
-/// The owner's production public key, supplied on 2026-10-28 using `pack_keygen`.
+/// Idle Foundry's production public key, made on 2026-10-28 with `pack_keygen`.
 /// Only the public half belongs here; no development or test key belongs in this slot.
 pub const IDLE_FOUNDRY_KEY: Option<TrustedKey> = Some(TrustedKey {
     id: "idlefoundry-1",
@@ -21,11 +21,11 @@ pub const TRUSTED_KEYS: &[TrustedKey] = match IDLE_FOUNDRY_KEY {
     None => &[],
 };
 
-// A public release's builds (`<PLUGIN>_PUBLIC_RELEASE=1`, or the Mac's `<PLUGIN>_REQUIRE_NOTARIZATION=1`: build.rs).
+// A public release's builds (`<PREFIX>_PUBLIC_RELEASE=1`, or the Mac's `<PREFIX>_REQUIRE_NOTARIZATION=1`: build.rs).
 #[cfg(skin_pack_release)]
 const _: () = assert!(
     IDLE_FOUNDRY_KEY.is_some(),
-    "Release blocked: fill plugin-kit-skin-pack::keys::IDLE_FOUNDRY_KEY with the owner's public key (the CA-72's docs/skin-packs.md, Signing first-party packs)"
+    "Release blocked: fill plugin-kit-skin-pack::keys::IDLE_FOUNDRY_KEY with Idle Foundry's public key (the CA-72's docs/skin-packs.md, Signing first-party packs)"
 );
 
 /// The release's first-party key must be present in the shared trust list too.

@@ -1,5 +1,5 @@
 //! A model run at twice the host's rate and decimated, for a circuit whose dynamics the host's
-//! sample step is too coarse for (the TR-808's rim shot: at 48 kHz its accented strike is -12 dB
+//! sample step is too coarse for (one percussion voice: at 48 kHz its accented strike is -12 dB
 //! from ngspice, at 96 kHz -27 dB).
 
 /// The decimator's stop band, dB.

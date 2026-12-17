@@ -155,7 +155,7 @@ impl BjtP {
         }
     }
 
-    /// A behavioural transistor (D58): its junctions exponential up to `i_lin` and straight on
+    /// A behavioural transistor: its junctions exponential up to `i_lin` and straight on
     /// above it (their slope there), so a junction driven hard forward is near linear.
     pub fn straightened(m: &Bjt, i_lin: f64) -> BjtP {
         let mut p = BjtP::new(m);
@@ -174,7 +174,7 @@ impl BjtP {
         }
     }
 
-    /// A behavioural transistor (D58): its junctions `n` times softer (the emission coefficient
+    /// A behavioural transistor: its junctions `n` times softer (the emission coefficient
     /// n), their saturation current refitted so that each junction carries `i_ref` at the same
     /// voltage as the device-level model's; all else its own.
     pub fn soft(m: &Bjt, n: f64, i_ref: f64) -> BjtP {
@@ -1007,7 +1007,7 @@ mod tests {
             &[vec![0.6, 0.003], vec![0.55, -0.05], vec![0.2, 0.0]],
         );
         // With a gain under 1, a knee and the input pair's base currents (an LM13600 section's
-        // fit, the MS-20's D107), up to a bias current past the knee.
+        // fit), up to a bias current past the knee.
         let lossy = Ota {
             gain: 0.959,
             i_knee: 6e-3,
@@ -1106,9 +1106,9 @@ mod tests {
     }
 
     /// ngspice 47's terminal currents (into the device: drain, source, bulk) for the two cards
-    /// above as the MS-20's CD4007 writes them (`LEVEL=1 VTO KP LAMBDA TOX=100n`, W = L = 1u),
+    /// above as a CD4007's card writes them (`LEVEL=1 VTO KP LAMBDA TOX=100n`, W = L = 1u),
     /// each held at (vd, vg, vs, vb) by voltage sources (the P-channel's negated), from an
-    /// operating point (omarchy, ngspice 47, 2026-11-07; the deck in K-CIRCUIT-MS20): cut off,
+    /// operating point (ngspice 47 on Linux, 2026-11-07): cut off,
     /// linear, saturated, inverse linear, inverse saturated, the bulk-source junction forward,
     /// the drain below the source, and deep in the linear region.
     const NGSPICE_MOS: [(bool, [f64; 4], [f64; 3]); 16] = [

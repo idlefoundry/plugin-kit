@@ -1,5 +1,5 @@
-//! How many workers: the CA-72's rules (its decisions.md R11, R39 and R-THREADS, approved by
-//! the owner on 2026-10-16), the same for every plug-in on the kit.
+//! How many workers: the CA-72's rules (its decisions.md R11, R39 and R-THREADS),
+//! the same for every plug-in on the kit.
 //!
 //! - **The budget**, B: every instance holding workers, in every process of the user's
 //!   ([`crate::seats`]), shares B = max(floor, N − 2 − A) workers, where N is the machine's
@@ -148,7 +148,7 @@ mod tests {
         assert_eq!(holds(budget_for(4, 2), 2, 2, 10), [1, 0]);
     }
 
-    /// The MC-79's UNISON on the Linux reference machine and the Windows machine: its voices
+    /// An instrument's UNISON on the Linux reference machine and the Windows machine: its voices
     /// less one bound it (UNISON 4, 3 workers; UNISON 2, 1), four instances of UNISON 4 three
     /// each on Linux (B 10) and on Windows (B 14, C 4).
     #[test]

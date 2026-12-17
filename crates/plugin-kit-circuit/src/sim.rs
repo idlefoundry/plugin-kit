@@ -1,8 +1,8 @@
 //! What a simulation takes as given besides the parts and the device cards: the behavioural
 //! models' internal constants, a film capacitor's dielectric loss, a pot's sections and
 //! SPICE's shunt. An instrument's lab writes the same numbers into its ngspice netlists, so the
-//! real-time model and the reference stay one circuit. From the TR-808's `olifant-circuit`
-//! (`sim.rs`), unchanged but for what is that instrument's own (K-CIRCUIT).
+//! real-time model and the reference stay one circuit. From the first instrument on the
+//! engine, unchanged but for what is that instrument's own.
 
 /// The smooth ramp the behavioural models' clamps use: max(z, 0) + k ln(1 + exp(-|z| / k)),
 /// which cannot overflow (the netlists write the same expression).

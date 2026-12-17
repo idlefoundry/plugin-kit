@@ -1,5 +1,5 @@
-//! A field and its character caret, from the CA-72's and CA-74's preset fields (R10,
-//! R18), with selection for their typed knob values (R-KNOB-ENTRY). Positions count
+//! A field and its character caret, from the CA-72's and Highstead's preset fields (the
+//! CA-72's R10 and R18), with selection for their typed knob values (R-KNOB-ENTRY). Positions count
 //! Unicode scalar values, not bytes or grapheme clusters. Measuring text is the caller's job.
 
 use std::ops::Range;

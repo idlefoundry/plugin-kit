@@ -495,7 +495,9 @@ impl Stepper {
             let it_round = it;
             let mut g = vec![0.0; nv];
             let mut gn = self.residual(r, &v, &mut g);
-            if std::env::var_os("OLIFANT_NEWTON_FIRST").is_some() && self.counters.steps < 40 {
+            if std::env::var_os("PLUGIN_KIT_CIRCUIT_NEWTON_FIRST").is_some()
+                && self.counters.steps < 40
+            {
                 let (mut w, mut wi) = (0.0f64, 0usize);
                 for i in 0..nv {
                     if g[i].abs() > w {
@@ -546,7 +548,9 @@ impl Stepper {
                     converged = true;
                     break;
                 }
-                if std::env::var_os("OLIFANT_NEWTON_DETAIL").is_some() && it > MAX_ITER - 6 {
+                if std::env::var_os("PLUGIN_KIT_CIRCUIT_NEWTON_DETAIL").is_some()
+                    && it > MAX_ITER - 6
+                {
                     let (mut w, mut wi) = (0.0f64, 0usize);
                     for i in 0..nv {
                         if (v_lim[i] - v[i]).abs() > w {
@@ -600,7 +604,7 @@ impl Stepper {
                 (self.held[k] - held_start[k]).abs() > 0.25 * swing
             }
         });
-        if it > 20 && std::env::var_os("OLIFANT_NEWTON_TRACE").is_some() {
+        if it > 20 && std::env::var_os("PLUGIN_KIT_CIRCUIT_NEWTON_TRACE").is_some() {
             eprintln!("newton: {it} iterations, converged {converged}");
         }
         self.counters.steps += 1;
@@ -642,7 +646,7 @@ impl Stepper {
                     lowest = lowest.min(m);
                 }
                 let z = (-lowest).max(0.0);
-                self.beta[sk] = match std::env::var("OLIFANT_HOLD").as_deref() {
+                self.beta[sk] = match std::env::var("PLUGIN_KIT_CIRCUIT_HOLD").as_deref() {
                     Ok("foh") => 0.0,
                     Ok("be") => 1.0,
                     _ => z * z / (z * z + STIFF * STIFF),

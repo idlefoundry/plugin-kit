@@ -1,4 +1,4 @@
-//! DRIVE's AUTO GAIN (the CA-74's R29): the output brought back down by as much as DRIVE made
+//! DRIVE's AUTO GAIN (Highstead's): the output brought back down by as much as DRIVE made
 //! the sound louder, measured for the sound itself. Off the audio thread, a plug-in's helper
 //! plays a few short notes through voices made as its engine's are ([`Measure`], the
 //! instrument's own), with the sound's controls, without DRIVE and at each of its steps, and

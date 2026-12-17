@@ -1,8 +1,8 @@
-//! The materials of the plug-ins' worn skins (decisions.md K5): pictures placed and resampled at
+//! The materials of the plug-ins' worn skins: pictures placed and resampled at
 //! a scale, the displays' glass, a lit button's light on the surface round it and its
 //! translucent cap lit from inside, dots filled as one shape, and the displays' lettering in
-//! dots. From the CA-74's worn skin (its R36 to R38); each plug-in brings its own pictures and
-//! colours (the CA-74's red: [`RED`], [`RED_LIGHT`]). Everything is drawn into a tiny-skia
+//! dots. From Highstead's worn skin; each plug-in brings its own pictures and
+//! colours (Highstead's red: [`RED`], [`RED_LIGHT`]). Everything is drawn into a tiny-skia
 //! pixmap, in a plug-in's units at a scale (pixels a unit).
 
 use std::fmt::{self, Display, Write as _};
@@ -101,9 +101,9 @@ pub struct Underlight {
     pub light: [f32; 3],
 }
 
-/// The CA-74's: red, its readouts' (its owner, 2026-10-08: "I think i might like the red better
-/// actually"; tried, an Edison bulb's orange, `#ff8519` and `#ffbd6e`, and its displays' teal,
-/// `#00d2a8` and `#24ecc4`, which "doesn't look natural").
+/// Highstead's: red, its readouts' (chosen over an Edison bulb's orange, `#ff8519` and
+/// `#ffbd6e`, and over its displays' teal, `#00d2a8` and `#24ecc4`, which did not look
+/// natural).
 pub const RED_LIGHT: Underlight = Underlight {
     rim: [1.0, 82.0 / 255.0, 50.0 / 255.0],   // #ff5232
     light: [1.0, 36.0 / 255.0, 18.0 / 255.0], // #ff2412
@@ -360,7 +360,7 @@ pub fn discs(
 
 /// A lit cap's light on the surface round it, made once for where the cap is at a scale (only
 /// the patch round it): brightest right at the gap under the cap's edge, falling off sharply
-/// (the owner: "keep the peak brightness very close to the edges with a sharp dropoff"). The cap
+/// (the peak brightness kept very close to the edges, with a sharp drop-off). The cap
 /// is drawn over it after (it stops the light over its top).
 #[derive(Debug)]
 pub struct Glow {
@@ -661,8 +661,7 @@ pub struct Tint {
     pub unlit: fn(f32) -> [f32; 3],
 }
 
-/// The CA-74's red (its owner, 2026-10-08: "those old school semi-translucent buttons from the
-/// 70's that would glow"): unlit, a deep red; lit, hot towards orange over the middle, a deeper
+/// Highstead's red (the semi-translucent buttons of the 1970s that glowed when lit): unlit, a deep red; lit, hot towards orange over the middle, a deeper
 /// red towards its edge. (Amber was tried there: lit `[1.25, 0.55 g^1.6, 0.08 g^3]` of the
 /// glow `g`, unlit `[0.26, 0.062, 0.003]` of the shade.)
 pub const RED: Tint = Tint {

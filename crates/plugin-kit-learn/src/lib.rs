@@ -1,4 +1,4 @@
-//! MIDI Learn (`docs/decisions.md` K3; the CA-72's R34): a hardware controller's absolute 7-bit
+//! MIDI Learn (the CA-72's `docs/decisions.md` R34): a hardware controller's absolute 7-bit
 //! control change, on its own MIDI channel, assigned to one of a plug-in's sound parameters;
 //! each instance its own table, saved with the host's project, never with the plug-in's sound
 //! presets. What a plug-in gives it is its list of what may be learned ([`Learnable`]) and the

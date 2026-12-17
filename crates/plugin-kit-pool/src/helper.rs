@@ -1,6 +1,6 @@
 //! A plug-in instance's own helper thread (the CA-72's decisions.md R23): it does for the audio
 //! thread what must not be done there, starting and stopping the instance's workers
-//! ([`crate::Crew::serve`]) and anything else the plug-in gives it (the MC-79 mends its spare
+//! ([`crate::Crew::serve`]) and anything else the plug-in gives it (one instrument mends its spare
 //! voices there), when the audio thread asks ([`Helper::ask`]: a bit set and an unpark,
 //! allocating nothing and waiting for nothing). In between it looks at the other processes'
 //! seats every [`LOOK`], so that the shares follow them ([`Budget::refresh`]).

@@ -1,7 +1,7 @@
 # Vendored: AudioUnitSDK
 
 Apple's base classes for Audio Units (version 2), which the Audio Unit's wrapper
-(`../clap-wrapper`) builds on (decisions.md R30). Not modified.
+(`../clap-wrapper`) builds on (the CA-72's `docs/decisions.md` R30). Not modified.
 
 [apple/AudioUnitSDK](https://github.com/apple/AudioUnitSDK), tag `AudioUnitSDK-1.1.0`,
 commit `53a9a2008aae7fb1b0a9f093dd523b9b12f6c0d9` (Apache License 2.0, `LICENSE.txt`):

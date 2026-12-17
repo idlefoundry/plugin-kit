@@ -35,7 +35,7 @@ def main():
     (work / "pipewire.conf").rename(work / "standalone-private.conf")
     build_env = dict(os.environ, CARGO_BUILD_JOBS="4", CARGO_TARGET_DIR=str(work / "target"))
     # Compilation never initializes an audio host. Low-priority jobs preserve
-    # the owner machine's interactive workload.
+    # the machine's interactive workload.
     subprocess.run(
         ["nice", "-n", "19", "ionice", "-c", "3", "cargo", "build", "-p",
          "plugin-kit-standalone", "--example", "private_device_probe"],

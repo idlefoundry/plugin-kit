@@ -1,4 +1,4 @@
-//! Preset list and drawer state, from the CA-72's R10, R18 and R44 and the CA-74's
+//! Preset list and drawer state, from the CA-72's R10, R18 and R44 and Highstead's
 //! `presets::Browser`. The caller copies metadata from its library's entries into
 //! [`Preset`], translates hit targets and keys, and executes returned requests.
 //! No file, parameter, window, layout, animation or MIDI implementation is held here.
@@ -49,7 +49,7 @@ pub enum Tab {
     All,
     Favourites,
     Mine,
-    /// Optional, as in the later CA-72 and CA-74: only unmodified factory entries.
+    /// Optional, as in the later CA-72 and Highstead: only unmodified factory entries.
     Factory,
 }
 
@@ -235,7 +235,7 @@ impl BrowserState {
         }
     }
 
-    /// CA-74 R37/R-PRESET-KEYS ends a prompt when filtering removes its row.
+    /// Highstead ends a prompt when filtering removes its row.
     /// The CA-72 default keeps a prompt while its preset still exists.
     pub fn set_prompts_require_visible_row(&mut self, on: bool) {
         self.prompts_require_visible_row = on;

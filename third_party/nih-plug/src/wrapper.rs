@@ -10,8 +10,6 @@ pub(crate) mod util;
 pub mod production;
 #[cfg(feature = "standalone")]
 pub mod standalone;
-#[cfg(feature = "vst3")]
-pub mod vst3;
 
 // This is used by the wrappers.
 pub use util::setup_logger;

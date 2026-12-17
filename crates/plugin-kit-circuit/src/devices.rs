@@ -2,8 +2,7 @@
 //! [`Library`] of cards a network is built with. The engine evaluates each kind with ngspice's
 //! equations (`crate::dev`). An instrument keeps its own cards (from its data sheets) and hands
 //! them over as a [`Library`]; every card here is referred to 25 C, as its circuit runs.
-//! The structures are the TR-808's (its `olifant-circuit`, from the MC-79's), moved unchanged
-//! (K-CIRCUIT).
+//! The structures come from the instruments the engine was first written for, moved unchanged.
 
 /// Boltzmann's constant over the electron charge, V/K.
 pub const K_OVER_Q: f64 = 8.617_333_262e-5;
@@ -77,7 +76,7 @@ pub struct Jfet {
     pub rs: f64,
 }
 
-/// An operational amplifier as a behavioural macromodel (mc-79's): a transconductance input
+/// An operational amplifier as a behavioural macromodel: a transconductance input
 /// stage limited to the slew rate, one dominant pole, an output that saturates `vsat_*` short
 /// of the rails, an output resistance, and the inputs' bias current.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -100,7 +99,7 @@ pub struct OpAmp {
     /// raised by (1 + rout / sr_load) so the output slews at `sr` into it (infinite: none).
     pub sr_load: f64,
     /// The clamp holding the internal node within the output's swing: its conductance, S, and
-    /// its knee, V (`sim::OPAMP_CLAMP_G` and `OPAMP_CLAMP_KNEE` are the TR-808's).
+    /// its knee, V (`sim::OPAMP_CLAMP_G` and `OPAMP_CLAMP_KNEE` are the defaults).
     pub clamp_g: f64,
     pub clamp_knee: f64,
 }
@@ -218,7 +217,7 @@ impl Library {
     }
 }
 
-/// The TR-808's cards (its `olifant-circuit`'s `devices.rs`, unchanged): the engine's own tests
+/// Cards of real devices, from the first instrument on the engine: the engine's own tests
 /// evaluate real devices with them. Not part of any instrument's library.
 #[cfg(test)]
 pub(crate) mod fixtures {
@@ -330,8 +329,8 @@ pub(crate) mod fixtures {
         rs: 0.0,
     };
 
-    /// uPC4558C (NEC): mc-79's 4558 macromodel (its C8, NJM4558 typical values), the same part,
-    /// with the uPC4558's own typical input bias current. Components C10.
+    /// uPC4558C (NEC): a 4558 macromodel (NJM4558 typical values), the same part,
+    /// with the uPC4558's own typical input bias current.
     pub const OA4558: OpAmp = OpAmp {
         name: "OA4558",
         a0: 1e5,

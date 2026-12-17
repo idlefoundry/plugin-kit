@@ -522,7 +522,7 @@ pub struct Live {
     pots: Vec<LPot>,
     nn: usize,
     np: usize,
-    /// The devices live only while a strike plays (D41: the gates, the pulse shapers, the
+    /// The devices live only while a strike plays (the gates, the pulse shapers, the
     /// common trigger, which a strike on a ringing voice moves otherwise than one from rest)
     /// come after the others (`nd_r` devices; `nn_r` controls, `ns_r` statics, `nq_r` charges):
     /// between strikes they are at rest and out of the step. The outputs' lanes are the others'
@@ -905,7 +905,7 @@ impl Live {
         // How far a control may move before Newton's Jacobian is made again: half the thermal
         // voltage at a junction (its conductance then changes by up to two thirds), a tenth of
         // a tanh's width; at once for the rest. The answer's tolerance is the same (a
-        // correction under a microvolt); kept, the Jacobian changes the bass drum's output by
+        // correction under a microvolt); kept, the Jacobian changes one voice's output by
         // -122 dB re the hit at VT, -139 dB at a tenth of it (2026-10-07).
         let vt = crate::dev::vt();
         let jscale: f64 = std::env::var("PLUGIN_KIT_CIRCUIT_JTOL")
@@ -1610,7 +1610,7 @@ impl Live {
     }
 
     /// As [`Live::set_pot`], the pot's resistance `scale` times its value (a part's tolerance:
-    /// ENTROPY, D73); at 1 exactly as [`Live::set_pot`].
+    /// ENTROPY); at 1 exactly as [`Live::set_pot`].
     pub fn set_pot_scaled(&mut self, refdes: &str, pos: f64, scale: f64) {
         let mut any = false;
         for p in &mut self.pots {
@@ -2043,8 +2043,8 @@ impl Live {
 
     /// A source's step inside the coming sample (`Live::step`): input `k` at `old` until the
     /// sample's fraction `f` (in (0, 1]), then at its value at the sample's end. The sample is
-    /// taken in sub-steps, the one that holds the step corrected to it (as the metal bank's
-    /// square waves come to the cowbell: their edges' times kept within the sample).
+    /// taken in sub-steps, the one that holds the step corrected to it (as an oscillator
+    /// bank's square waves come to a voice: their edges' times kept within the sample).
     pub fn edge(&mut self, k: usize, f: f64, old: f64) {
         self.edges.push((k, f, old));
     }
@@ -2322,7 +2322,7 @@ impl Live {
         // A played-back strike's controls, the full model's solution, start the devices live
         // only in strikes (the trigger's path, the same whatever rings) as they are; the
         // ring's devices (near a solution of the full model's, not of this step's, which may
-        // have another one near: the rim shot's accented kick) the prediction limited as a
+        // have another one near: one voice's accented strike) the prediction limited as a
         // Newton step from the last solution would be (a junction predicted far forward would
         // be walked back a thermal voltage an iteration).
         let hinted = self.hinted && self.use_hints;

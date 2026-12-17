@@ -45,8 +45,8 @@ pub fn with<R>(token: Option<Arc<AtomicBool>>, f: impl FnOnce() -> R) -> R {
 }
 
 /// A point a build may stop at: the token looked at every call. (It once looked every 1024th:
-/// a step of the hand clap's full model takes milliseconds, so that was seconds between looks,
-/// D106; a look is a few nanoseconds, a step of any model at least tens of microseconds.)
+/// a step of a large voice's full model takes milliseconds, so that was seconds between looks;
+/// a look is a few nanoseconds, a step of any model at least tens of microseconds.)
 #[inline]
 pub fn point() {
     now();

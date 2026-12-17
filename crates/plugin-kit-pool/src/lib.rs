@@ -1,6 +1,5 @@
 //! The plug-ins' voice workers: the CA-72's thread model (its decisions.md R11, R21, R23,
-//! R-THREADS, R-SPIN, R-LO-WORKERS and R-DROPOUTS), generic over the voices a plug-in gives it
-//! (the kit's K-POOL).
+//! R-THREADS, R-SPIN, R-LO-WORKERS and R-DROPOUTS), generic over the voices a plug-in gives it.
 //!
 //! - **Workers only while needed.** An instance's [`Crew`] holds a [`Pool`] only while the
 //!   plug-in wants workers (more than one voice to share). Its audio thread asks for one and

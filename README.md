@@ -6,9 +6,9 @@ have in common, from measuring a render to the patched plug-in framework, lives 
 so that a fix made for one reaches them all. Licensed under Apache-2.0 (`LICENSE`),
 with brand and paid 4K `.ifskin` skin pack terms in `TRADEMARKS.md`.
 
-**Status:** 0.3.0: the first pieces (`docs/decisions.md` K1), one ngspice runner for every lab
-(K2), and the update check, MIDI Learn and a patched softbuffer from the CA-72 (K3). The plug-ins
-move onto it one at a time; until one has, it keeps its own copies.
+**Status:** 0.3: the crates below, taken by the plug-ins at one commit. A plug-in moves onto
+the kit one piece at a time; until it has, it keeps its own copy of that piece. How the kit
+is divided, and what stays with each plug-in, is in `docs/architecture.md`.
 
 ## What is here
 
@@ -20,23 +20,24 @@ move onto it one at a time; until one has, it keeps its own copies.
 | `crates/plugin-kit-standalone-ui` | Audio and MIDI menu choices, asynchronous settings drafts, alerts and error dialog text for standalone editors |
 | `crates/plugin-kit-spice` | ngspice 47 as the offline circuit reference: runs netlists in batch mode, reads their rawfiles, fails on anything ngspice reports as an error; on Linux, macOS and Windows; at most four runs on a machine at once, at the lowest priority |
 | `crates/plugin-kit-rt` | Real-time threads: promotion to the audio threads' scheduling (macOS time constraint, Linux `SCHED_FIFO`, Windows MMCSS), CPU pinning, a watchdog that demotes a starving thread, a backoff for waits |
-| `crates/plugin-kit-pool` | The voices' worker threads: an instance's pool held only while it has voices to share, started and stopped by a helper thread of its own and never on the audio thread; one budget of workers for every process of the user's (seat files), shared evenly by the instances holding them; every voice played whole by one thread, so the samples are the same with any number of workers (K-POOL) |
+| `crates/plugin-kit-pool` | The voices' worker threads: an instance's pool held only while it has voices to share, started and stopped by a helper thread of its own and never on the audio thread; one budget of workers for every process of the user's (seat files), shared evenly by the instances holding them; every voice played whole by one thread, so the samples are the same with any number of workers |
 | `crates/plugin-kit-update` | The update check, made when the user asks: the latest release on GitHub through the system's curl (HTTPS only, 20 s, 1 MB, nothing sent but the request), read by the editor each frame with no thread waiting, and the installer for the system opened in the browser, from the repository's releases only |
 | `crates/plugin-kit-learn` | MIDI Learn's core: the 16 × 128 table of atomics the audio thread reads, a plug-in's list of learnable parameters, reserved controllers, absolute 7-bit values on an exact channel, jump takeover, one controller a control and one control a controller, the table saved by parameter id with the host's project, the glide of a learned knob |
-| `crates/plugin-kit-library` | The TOML preset library under the shared Idle Foundry root: built-in factory sounds with a user overlay, portable names, search, tags and favourites, complete file replacements and a plug-in supplied parameter codec; no window or framework types (`docs/editor-split.md`) |
+| `crates/plugin-kit-library` | The TOML preset library under the shared Idle Foundry root: built-in factory sounds with a user overlay, portable names, search, tags and favourites, complete file replacements and a plug-in supplied parameter codec; no window or framework types (`docs/architecture.md`) |
 | `crates/plugin-kit-settings` | The computer's `settings.toml` beside its preset library: changes to chosen keys under a file lock, unknown values kept and unreadable files left alone; the shared data root and complete TOML replacements |
 | `crates/plugin-kit-pixels` | Damage rectangles clipped and merged, sparse pictures, clipped replacement and source-over, conversion to window pixels within the damage, and phosphor masks blurred and tinted; every picture, colour and measurement supplied by the plug-in |
 | `crates/plugin-kit-editor-state` | One frame clock and shared asynchronous still parts; drags by discrete steps; Unicode text carets and typed values; caller-measured menus; a preset browser's search, filters, prompts, scrolling and caller actions; no drawing, library I/O, dependencies or framework types |
-| `crates/plugin-kit-materials` | The worn skins' materials: pictures placed and resampled at a scale, a display's glass, a lit button's light on the surface round it and its translucent cap lit from inside, dots filled as one shape, a dot-matrix display's lettering (K5) |
-| `crates/plugin-kit-stereo` | The stereo and DRIVE's AUTO GAIN: a constant-power pan law, where SCATTER places the voices (EVEN, CENTER) and DOUBLE its pairs, INNER's band on either side (K7), the places' glide and the trims of voices summed; AUTO GAIN's curve measured off the audio thread for each sound, K-weighted, read by the audio thread without a lock and saved with the session (K6) |
-| `crates/plugin-kit-skin-pack` | Skin packs, every plug-in's looks: a pack's folder or `.ifskin` read as untrusted input within limits, its manifest, licence, provenance and declarations, its PNG, strict-SVG and font files checked, its signature verified offline against Idle Foundry's built-in key, and the shared `Idle Foundry/Skins/` folder (K-SKIN-PACK; the format is the CA-72's `docs/skin-packs.md`) |
+| `crates/plugin-kit-materials` | The worn skins' materials: pictures placed and resampled at a scale, a display's glass, a lit button's light on the surface round it and its translucent cap lit from inside, dots filled as one shape, a dot-matrix display's lettering |
+| `crates/plugin-kit-stereo` | The stereo and DRIVE's AUTO GAIN: a constant-power pan law, where SCATTER places the voices (EVEN, CENTER) and DOUBLE its pairs, INNER's band on either side, the places' glide and the trims of voices summed; AUTO GAIN's curve measured off the audio thread for each sound, K-weighted, read by the audio thread without a lock and saved with the session |
+| `crates/plugin-kit-skin-pack` | Skin packs, every plug-in's looks: a pack's folder or `.ifskin` read as untrusted input within limits, its manifest, licence, provenance and declarations, its PNG, strict-SVG and font files checked, its signature verified offline against Idle Foundry's built-in key, and the shared `Idle Foundry/Skins/` folder (the format is the CA-72's `docs/skin-packs.md`) |
 | `crates/plugin-kit-standalone` | Standalone instruments' audio/MIDI settings, safe stream ownership, routing, capture-clock adaptation, recovery and atomic sessions; CPAL 0.15.3 and midir 0.9.1, with a processor/editor adapter supplied by the instrument (`docs/standalone.md`) |
-| `crates/plugin-kit-agent` | Agents operate a standalone instrument through MCP: a stdio bridge an agent's client starts, a local socket (owner-only, no TCP) the application opens only when the player allows it, discovery of running instances, and an inbox answered on the window thread; the instrument supplies its name and its tools (K-AGENT) |
-| `crates/plugin-kit-circuit` | A transcribed circuit in real time: an instrument's typed parts and device cards as node equations, the operating point (SPICE's junction limiting, source and gmin stepping), the state space with its exact modal steps and its reduction by balanced truncation, and a stepper that solves each device by ngspice's equations (Gummel-Poon, diode, JFET, MOS level 1, op-amp and other behavioural models) each step; a decimator for a model run at twice the rate (the TR-808's engine's foundation, K-CIRCUIT) |
+| `crates/plugin-kit-agent` | Agents operate a standalone instrument through MCP: a stdio bridge an agent's client starts, a local socket (owner-only, no TCP) the application opens only when the player allows it, discovery of running instances, and an inbox answered on the window thread; the instrument supplies its name and its tools |
+| `crates/plugin-kit-circuit` | A transcribed circuit in real time: an instrument's typed parts and device cards as node equations, the operating point (SPICE's junction limiting, source and gmin stepping), the state space with its exact modal steps and its reduction by balanced truncation, and a stepper that solves each device by ngspice's equations (Gummel-Poon, diode, JFET, MOS level 1, op-amp and other behavioural models) each step; a decimator for a model run at twice the rate |
 | `crates/plugin-kit-queue` | Packed atomic event/frame queues with one-attempt operations: no unsafe code, allocation, retry loop or dependency on an audio backend |
-| `third_party/nih-plug` | The plug-in framework, at upstream's commit with twenty-four changes (`PATCHES.md`) |
+| `third_party/nih-plug` | The plug-in framework, at upstream's commit with twenty-five changes, its VST3 wrapper and GPL-3.0 bindings removed (`PATCHES.md`) |
 | `third_party/baseview` | The editor's and the standalones' windows, with six changes for Windows, four for macOS and four for Linux (`PATCHES.md`) |
 | `third_party/softbuffer` | The editor's pixels, at the 0.4.8 release with two changes for macOS: for hosts that load several plug-ins into one process, and the frame kept and shown in tiles, only where it changed (`PATCHES.md`) |
+| `third_party/cpal` | The standalones' audio devices, at the 0.15.3 release with three changes to its CoreAudio backend (`PATCHES.md`) |
 | `third_party/clap-wrapper`, `clap`, `AudioUnitSDK` | The Audio Unit, built from a plug-in's CLAP (`clap-wrapper/PATCHES.md`, `VENDORED.md`) |
 
 ## Using it
@@ -118,8 +119,8 @@ The vendored crates are not members of this workspace; the plug-ins build and te
 
 ## Credits and licences
 
-- nih-plug, by Robbert van der Helm (ISC; default-features disabled so its optional GPL-3.0
-  VST3 bindings are not built).
+- nih-plug, by Robbert van der Helm (ISC; this copy has no VST3 wrapper, so it takes none of
+  the GPL-3.0 VST3 bindings upstream's does).
 - baseview, by the RustAudio contributors (MIT or Apache-2.0).
 - softbuffer, by the rust-windowing contributors (MIT or Apache-2.0).
 - clap-wrapper, by the Free Audio contributors (MIT); the CLAP headers (MIT); Apple's
@@ -127,6 +128,7 @@ The vendored crates are not members of this workspace; the plug-ins build and te
 - CPAL, by the RustAudio contributors (Apache-2.0); midir, by its contributors (MIT);
   crossbeam-channel (MIT or Apache-2.0); tempfile (MIT or Apache-2.0).
 
-Each keeps its licence in its folder. Everything else here is licensed under
+Each keeps its licence in its folder, and `THIRD-PARTY-NOTICES.txt` lists them with their
+upstream sources and the changes made here. Everything else here is licensed under
 `Apache-2.0` (`LICENSE`), Copyright © 2026 Idle Foundry Ltd.
 See `TRADEMARKS.md` for trademark and paid 4K `.ifskin` skin pack terms.

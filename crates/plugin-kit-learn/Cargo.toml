@@ -15,13 +15,5 @@ nih_plug = { path = "../../third_party/nih-plug", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
 
-[features]
-# Opt-in legacy VST3 host test (off by default so default builds carry zero vst3-sys).
-legacy-vst3-host-test = ["nih_plug/vst3"]
-
-[[test]]
-name = "vst3_host"
-required-features = ["legacy-vst3-host-test"]
-
 [lints]
 workspace = true

@@ -1,0 +1,135 @@
+THIRD-PARTY NOTICES
+===================
+
+plugin-kit is Copyright (c) 2026 Idle Foundry Ltd. and is licensed under the Apache
+License, Version 2.0 (LICENSE). It contains third-party software, listed below with where
+each came from, the licence it is under and where its changes are recorded. Each
+component's own licence file is kept in its folder and governs that component; this file
+is a guide to them and does not replace them.
+
+No component here is under a copyleft licence. In particular the vendored nih-plug has no
+VST3 wrapper: upstream's is built on the GPL-3.0 `vst3-sys` bindings, and neither the
+wrapper nor the bindings are part of this repository (third_party/nih-plug/PATCHES.md,
+change 25).
+
+
+1. Vendored source (third_party/)
+---------------------------------
+
+Each is a copy of its upstream at the commit named, with the parts named in its notes left
+out. "Changes" names the file that describes every change made here to the copy.
+
+nih-plug (the crates `nih_plug` and `nih_plug_derive`)
+  Folder:    third_party/nih-plug
+  Upstream:  https://github.com/robbert-vdh/nih-plug
+             commit de421011f41a6d10fc8c7a6084e4f4dee0143683
+  Licence:   ISC (third_party/nih-plug/LICENSE)
+             Copyright (c) 2022-2024 Robbert van der Helm
+  Changes:   third_party/nih-plug/PATCHES.md (twenty-five changes; the VST3 wrapper and its
+             `vst3` feature are removed)
+
+baseview
+  Folder:    third_party/baseview
+  Upstream:  https://github.com/RustAudio/baseview
+             commit 9a0b42c09d712777b2edb4c5e0cb6baf21e988f0
+  Licence:   MIT OR Apache-2.0 (third_party/baseview/LICENSE-MIT,
+             third_party/baseview/LICENSE-APACHE)
+             Copyright the baseview contributors
+  Changes:   third_party/baseview/PATCHES.md (sixteen changes, for Windows, macOS and X11)
+
+softbuffer
+  Folder:    third_party/softbuffer
+  Upstream:  https://github.com/rust-windowing/softbuffer
+             release 0.4.8, commit d871852faa1137d4615b99b9ad31c3ba80f345b5
+  Licence:   MIT OR Apache-2.0 (third_party/softbuffer/LICENSE-MIT,
+             third_party/softbuffer/LICENSE-APACHE)
+             Copyright 2022 Kirill Chibisov
+  Changes:   third_party/softbuffer/PATCHES.md (three changes, for macOS and X11)
+
+CPAL
+  Folder:    third_party/cpal
+  Upstream:  https://github.com/RustAudio/cpal
+             release 0.15.3, commit ac6cbb2ba55e61665a35ab88ae136a83380d1354
+  Licence:   Apache-2.0 (third_party/cpal/LICENSE)
+             Copyright the CPAL contributors
+  Changes:   third_party/cpal/PATCHES.md (two upstream corrections backported and one
+             change, all in the CoreAudio backend, and two compiler-only cleanups)
+
+clap-wrapper
+  Folder:    third_party/clap-wrapper
+  Upstream:  https://github.com/free-audio/clap-wrapper
+             tag v0.16.0, commit 1cca996e96f29ab2be7ae9f8cfe532bbc92e1dd6
+  Licence:   MIT (third_party/clap-wrapper/LICENSE)
+             Copyright (c) 2022 defiantnerd
+  Changes:   third_party/clap-wrapper/PATCHES.md (seven changes, in the Audio Unit wrapper)
+
+  clap-wrapper carries two libraries of its own, unchanged here:
+
+  {fmt} 11.1.4
+    Folder:    third_party/clap-wrapper/libs/fmt
+    Upstream:  https://github.com/fmtlib/fmt
+    Licence:   MIT, with the optional exception for embedded object code; the text is in
+               third_party/clap-wrapper/libs/fmt/fmt/format.h
+               Copyright (c) 2012 - present, Victor Zverovich
+
+  PreSonus Plug-In Extensions (ipslgainreduction.h)
+    Folder:    third_party/clap-wrapper/libs/psl
+    Upstream:  https://github.com/fenderdigital/presonus-plugin-extension
+    Licence:   Public domain ("Written and placed in the PUBLIC DOMAIN by PreSonus
+               Software Ltd.")
+
+CLAP (the headers)
+  Folder:    third_party/clap
+  Upstream:  https://github.com/free-audio/clap
+             tag 1.2.6, commit 69a69252fdd6ac1d06e246d9a04c0a89d9607a17
+  Licence:   MIT (third_party/clap/LICENSE)
+             Copyright (c) 2021 Alexandre BIQUE
+  Changes:   none (third_party/clap/VENDORED.md)
+
+AudioUnitSDK
+  Folder:    third_party/AudioUnitSDK
+  Upstream:  https://github.com/apple/AudioUnitSDK
+             tag AudioUnitSDK-1.1.0, commit 53a9a2008aae7fb1b0a9f093dd523b9b12f6c0d9
+  Licence:   Apache-2.0 (third_party/AudioUnitSDK/LICENSE.txt)
+             Copyright (c) 2000-2021 Apple Inc.
+  Changes:   none (third_party/AudioUnitSDK/VENDORED.md)
+
+
+2. Test fixtures
+----------------
+
+Jost (Jost-400-Book.ttf)
+  Folder:    crates/plugin-kit-skin-pack/tests/fixtures/jost
+  Upstream:  https://github.com/indestructible-type/Jost
+  Licence:   SIL Open Font License 1.1 (OFL.txt in that folder)
+             Copyright 2020 The Jost Project Authors
+  Use:       read by the skin packs' tests as a font a pack may hold; not part of any
+             library built from this repository.
+
+
+3. Dependencies resolved by Cargo
+---------------------------------
+
+The crates also depend on packages that Cargo downloads when they are built. Those are
+not part of this repository; `Cargo.lock` names each one and its version, and each is
+distributed under its own licence, which `cargo metadata` reports and its package holds.
+
+At this commit every package in `Cargo.lock` is offered under at least one of these
+permissive licences: MIT, Apache-2.0 (some with the LLVM exception), BSD-2-Clause,
+BSD-3-Clause, ISC, Zlib, 0BSD, the Unlicense, BlueOak-1.0.0 or Unicode-3.0. None is
+offered only under a copyleft licence, and none comes from the `vst3-sys` repository.
+The packages whose only licence is not MIT or Apache-2.0 are:
+
+  BSD-3-Clause   tiny-skia, tiny-skia-path, curve25519-dalek, ed25519-dalek, subtle,
+                 bindgen
+  BSD-2-Clause   arrayref
+  ISC            libloading, nih_log
+  Zlib           zlib-rs
+  Unicode-3.0    unicode-ident (with MIT OR Apache-2.0)
+
+One package comes from a git repository rather than crates.io: `clap-sys`, from
+https://github.com/micahrj/clap-sys at commit 25d7f53fdb6363ad63fbd80049cb7a42a97ac156
+(MIT OR Apache-2.0), which nih-plug takes for its CLAP wrapper.
+
+A plug-in that ships binaries built with these crates includes the notices their licences
+require in its own release.

@@ -17,10 +17,8 @@ The following marks, names, logos, and trade dress are trademarks of Idle Foundr
 (whether registered or unregistered):
 
 - **Idle Foundry** and **Idle Foundry Ltd.**
-- Idle Foundry product names, model designations, and plugin identifiers, including
-  **CA-72**, **CA-74**, **Highstead**, **IF-20**, **MC-79**, **Olifant**, **Resonator**,
-  **Electric Keys**, and **Ohr**, along with their associated logos, badges, icons, and
-  distinctive product branding.
+- Idle Foundry product names, designations, and plugin identifiers, along with their
+  associated logos, badges, icons, and distinctive product branding.
 
 ## Permitted and Prohibited Uses
 

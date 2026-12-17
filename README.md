@@ -127,6 +127,7 @@ The vendored crates are not members of this workspace; the plug-ins build and te
 - CPAL, by the RustAudio contributors (Apache-2.0); midir, by its contributors (MIT);
   crossbeam-channel (MIT or Apache-2.0); tempfile (MIT or Apache-2.0).
 
-Each keeps its licence in its folder. Everything else here is licensed under
+Each keeps its licence in its folder, and `THIRD-PARTY-NOTICES.txt` lists them with their
+upstream sources and the changes made here. Everything else here is licensed under
 `Apache-2.0` (`LICENSE`), Copyright © 2026 Idle Foundry Ltd.
 See `TRADEMARKS.md` for trademark and paid 4K `.ifskin` skin pack terms.

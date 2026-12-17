@@ -114,7 +114,7 @@ fn unhex<const N: usize>(s: &str) -> Option<[u8; N]> {
     Some(out)
 }
 
-/// A signing key from its 32 secret bytes in hexadecimal (the owner's key file).
+/// A signing key from its 32 secret bytes in hexadecimal (the signer's key file).
 pub fn signing_key(secret_hex: &str) -> Option<SigningKey> {
     unhex::<32>(secret_hex).map(|b| SigningKey::from_bytes(&b))
 }

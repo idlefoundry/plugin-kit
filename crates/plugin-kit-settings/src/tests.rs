@@ -82,7 +82,7 @@ fn the_settings_are_kept_and_a_bad_file_left_alone() {
 }
 
 /// Per-key changes keep the other editor's latest choices and unknown fields,
-/// including nested fields (the CA-72's and CA-74's later settings review).
+/// including nested fields (the CA-72's and Highstead's later settings review).
 #[test]
 fn one_editors_choice_does_not_undo_anothers() {
     let dir = tempfile::tempdir().unwrap();

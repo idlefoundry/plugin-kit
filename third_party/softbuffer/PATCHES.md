@@ -15,11 +15,11 @@ one, sorted by path, as
 this directory) was `7dd456dac30f609950356c97f8307ee55052eaf9e1b815c96d09309db603d92b`.
 
 A plug-in takes this copy in place of crates.io's through its workspace's
-`[patch.crates-io]`, by git at the kit's commit (`docs/decisions.md` K3), with the features it
+`[patch.crates-io]`, by git at the kit's commit, with the features it
 took before.
 
-Two changes, for macOS only, in `src/backends/cg.rs` (the first in `docs/decisions.md` K3;
-found and made for the CA-72, its `docs/decisions.md` R41, R59 and R60):
+Two changes, for macOS only, in `src/backends/cg.rs` (found and made for the CA-72,
+its `docs/decisions.md` R41, R59 and R60):
 
 1. **Each copy of softbuffer registers an observer class of its own.** The CoreGraphics
    backend keeps its layer in step with the view's through an Objective-C object observing the
@@ -49,7 +49,7 @@ found and made for the CA-72, its `docs/decisions.md` R41, R59 and R60):
    version, `softbuffer::backends::cg::Observer0.4.8`) does not tell that code apart: upstream's
    master, changed since 0.4.8, still calls itself 0.4.8.
 
-   The plug-ins' test `tests/softbuffer_copies.rs` (the CA-74's in `crates/ca74-plugin`, from
+   The plug-ins' test `tests/softbuffer_copies.rs` (each plug-in's own, from
    the CA-72's) registers the names an unpatched copy and a patched one take, then makes a
    surface; without this change it panics as above.
 
@@ -87,11 +87,11 @@ same files from it, remove the same tables, apply the changes again, and run the
 test above and a plug-in's editor on macOS. If a newer release keeps its buffer and honours
 damage itself, the second change can go.
 
-3. **Flush each X11 presentation (K-X11-PRESENT, 2026-10-29).** Both whole and damaged
+3. **Flush each X11 presentation (2026-10-29).** Both whole and damaged
    presents queued X requests without flushing the connection. With MIT-SHM the image and
    completion query are small: a quiet editor's last frame stayed in the client until the next
-   buffer request waited for completion. Malleant's Audio & MIDI dialog logically closed on
-   Escape but could remain visible until its 2 s safety repaint (R68). Flush after submitting
+   buffer request waited for completion. An instrument's Audio & MIDI dialog logically closed on
+   Escape but could remain visible until its 2 s safety repaint. Flush after submitting
    either backend's image; retain the asynchronous SHM completion wait before buffer reuse.
    No focus, key handling, repaint interval or audio code changes. `tests/x11_present.rs`
    observes a mapped window from a separate X connection, without requesting another frame:

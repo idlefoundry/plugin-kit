@@ -1,8 +1,8 @@
 //! The Model Context Protocol over standard input and output: newline-delimited JSON-RPC 2.0,
 //! one message a line. Its shape (the protocol revisions spoken, `initialize`, `tools/list`,
 //! `tools/call` answering a failed call as a result with `isError` rather than a JSON-RPC
-//! error, so that the agent reads why) follows the owner's DAW's MCP server (DAW-v3,
-//! `crates/daw-api/src/mcp.rs`, Apache-2.0 as this is). Every tool is carried out by a
+//! error, so that the agent reads why) follows an earlier MCP server of Idle Foundry's
+//! (Apache-2.0 as this is). Every tool is carried out by a
 //! [`Backend`]: the bridge's, which passes it to a instrument (`bridge.rs`), or a test's.
 
 use serde_json::{Value, json};
@@ -12,7 +12,7 @@ use super::tools::Tool;
 use super::{ApiError, Reply, codes};
 use crate::Config;
 
-/// Protocol revisions this server speaks, newest first (DAW-v3's).
+/// Protocol revisions this server speaks, newest first.
 pub const PROTOCOL_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
 /// The longest line read: a request is a few hundred bytes; past this it is refused.

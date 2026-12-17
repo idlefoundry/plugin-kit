@@ -22,8 +22,8 @@ floor, and one change of our own (3) is made. No other backend, API or audio-for
    `kAudioDevicePropertyBufferFrameSizeRange` as a property, instead of making a
    HAL AudioUnit and setting its `CurrentDevice` to read the same range. Setting
    the device creates an IO proc on it: for an input probe, that is what asked
-   for microphone access at every launch, and for five virtual drivers on the
-   owner's Mac (Steam Streaming, Virtual Desktop, Immersed) the call never
+   for microphone access at every launch, and for five virtual drivers on one
+   Mac (Steam Streaming, Virtual Desktop, Immersed) the call never
    returned, so listing never finished. Listing now reads properties only; only
    building a stream makes an AudioUnit. `cpal::coreaudio_audio_units_made()`
    (hidden) counts the AudioUnits made, so a test can prove that listing makes

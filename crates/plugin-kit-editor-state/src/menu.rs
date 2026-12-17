@@ -1,5 +1,5 @@
-//! Menu rows and placement, from the CA-72's and CA-74's `learn::Menu` (R34,
-//! R51). The caller measures and draws every row, including titles and group heads,
+//! Menu rows and placement, from the CA-72's and Highstead's `learn::Menu` (the CA-72's
+//! R34 and R51). The caller measures and draws every row, including titles and group heads,
 //! and translates its hit test to a row index. This module supplies no lettering or sizes.
 
 #[derive(Clone, Debug, PartialEq, Eq)]

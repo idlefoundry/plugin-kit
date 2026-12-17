@@ -5,8 +5,8 @@
 //! are checked against its answers. ngspice is a tool here, never a dependency of the plug-in:
 //! nothing in it links or starts ngspice.
 //!
-//! - [`Ngspice::find`] looks for the binary: `NGSPICE` (it was `CA72_NGSPICE`, `CA74_NGSPICE`,
-//!   `MC79_NGSPICE` and `TR808_NGSPICE` in each plug-in's own copy), then the newest
+//! - [`Ngspice::find`] looks for the binary: `NGSPICE` (one name for every plug-in, where each
+//!   plug-in's own copy of the runner once read a `<PLUGIN>_NGSPICE` of its own), then the newest
 //!   `~/.local/opt/ngspice-*/bin/ngspice`, then Homebrew's, then (on Windows) the official
 //!   package's console build `C:\Spice64\bin\ngspice_con.exe`, then `PATH`. Results differ in
 //!   their last bits between builds (Windows' from Linux's by about -88 dB): a reference is
@@ -16,7 +16,7 @@
 //!   mode and reads the rawfiles back ([`Plot`]).
 //! - Anything ngspice reports as an error (a singular matrix, a timestep too small, an
 //!   unknown model, a failed analysis) is an [`Error`], never a partial result.
-//! - The machines are shared (from the TR-808's runner, its decisions D3 and D32): every run
+//! - The machines are shared: every run
 //!   takes one of the machine's slots ([`SLOTS`] unless the machine sets its own, [`Slot`]), holds the timing lock shared (so
 //!   a timing run that holds it exclusively keeps simulations from starting), and runs at the
 //!   lowest priority (nice 19; on Windows below normal, without a console window).
@@ -248,16 +248,16 @@ fn low_priority(program: &Path) -> Command {
     c
 }
 
-/// How many ngspice runs the plug-ins' labs let run at once on a machine (the owner's rule: at
-/// most four; other agents' runs share the machine).
+/// How many ngspice runs the plug-ins' labs let run at once on a machine: at most four, since
+/// other work shares the machine.
 pub const SLOTS: usize = 4;
 
 /// The most slots a machine's `count` file may set ([`slots_in`]).
 pub const MAX_SLOTS: usize = 32;
 
 /// How many slots the machine allows in `dir`: the whole number in `dir/count` (1 to
-/// [`MAX_SLOTS`]), which the owner writes on a machine given over to long runs (the idle Windows
-/// machine's 12, ARP 2600 D37); without that file, or with anything else in it, [`SLOTS`]. A file
+/// [`MAX_SLOTS`]), written by hand on a machine given over to long runs (12, say, on an idle
+/// workstation); without that file, or with anything else in it, [`SLOTS`]. A file
 /// rather than a variable, so the count is the machine's and not one process's.
 pub fn slots_in(dir: &Path) -> usize {
     std::fs::read_to_string(dir.join("count"))
@@ -269,8 +269,7 @@ pub fn slots_in(dir: &Path) -> usize {
 
 /// One of the machine's run slots ([`SLOTS`], or its `count` file's, [`slots_in`]): an exclusive
 /// lock on one of
-/// `~/.cache/ngspice-slots/slot-N.lock` (or under `NGSPICE_SLOTS_DIR`; the TR-808's own copy
-/// used `~/.cache/808-ngspice-slots`), held until dropped, shared by every plug-in's lab on the
+/// `~/.cache/ngspice-slots/slot-N.lock` (or under `NGSPICE_SLOTS_DIR`), held until dropped, shared by every plug-in's lab on the
 /// machine. A process waits for a free slot. Without a home directory there is no limit.
 #[derive(Debug)]
 pub struct Slot {

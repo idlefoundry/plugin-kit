@@ -268,7 +268,7 @@ fn a_cmos_inverter_switches_at_half_its_supply_and_sits_at_its_rails() {
 
 #[test]
 fn a_jfets_ohmic_contacts_and_built_in_potential_match_ngspice() {
-    // ngspice 47's drain node (omarchy, 2026-11-07; the deck in K-CIRCUIT-MS20, its rshunt the
+    // ngspice 47's drain node (on Linux, 2026-11-07; its rshunt the
     // network's default and its tolerances tight): 15 V through 100 ohm into the drain, the
     // source at ground through the card's 1 k contact, the gate at 0, -0.3 and -0.6 V.
     static J: Jfet = Jfet {
@@ -316,8 +316,8 @@ fn a_jfets_ohmic_contacts_and_built_in_potential_match_ngspice() {
 
 #[test]
 fn a_loaded_cmos_inverters_step_converges_on_ngspice() {
-    // ngspice 47's output (Gear order 2, 0.05 us steps, reltol 1e-6; the deck in
-    // K-CIRCUIT-MS20) for the inverter above with 100 nF on its output, its input ramped from
+    // ngspice 47's output (Gear order 2, 0.05 us steps, reltol 1e-6)
+    // for the inverter above with 100 nF on its output, its input ramped from
     // 0 to 15 V over the third sample at 192 kHz, every fourth sample from the first.
     const NGSPICE: [f64; 15] = [
         14.999999997,

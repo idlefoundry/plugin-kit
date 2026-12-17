@@ -1,4 +1,4 @@
-//! One deadline clock, from both released editors (CA-72 R48 and CA-74 R-ULTRA).
+//! One deadline clock, from both released editors (the CA-72's R48, and Highstead's).
 use std::time::{Duration, Instant};
 
 /// Both editors round their thirtieth of a second to the nearest nanosecond.

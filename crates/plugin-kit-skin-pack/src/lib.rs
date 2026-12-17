@@ -1,5 +1,5 @@
-//! Idle Foundry's skin packs, every plug-in's (plugin-kit's K-SKIN-PACK; first made for the CA-72,
-//! whose `docs/decisions.md` the `R-` references here are, R-SKIN-PACKS the format): a folder of artwork and declarative
+//! Idle Foundry's skin packs, every plug-in's (first made for the CA-72, whose
+//! `docs/decisions.md` the `R-` references here are, R-SKIN-PACKS the format): a folder of artwork and declarative
 //! appearance data that a plug-in's open-source renderer draws its editor with. A pack holds no
 //! code: its files are a manifest (`skin.toml`), the plug-in's layout data, pictures (PNG),
 //! drawings (a strict subset of SVG), fonts (OpenType or TrueType) and texts (its licence, its

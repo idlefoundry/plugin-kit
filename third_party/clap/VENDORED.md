@@ -1,7 +1,7 @@
 # Vendored: CLAP
 
 The CLAP headers the Audio Unit's wrapper (`../clap-wrapper`) is built against
-(decisions.md R30). Not modified.
+(the CA-72's `docs/decisions.md` R30). Not modified.
 
 [free-audio/clap](https://github.com/free-audio/clap), tag `1.2.6`, commit
 `69a69252fdd6ac1d06e246d9a04c0a89d9607a17` (MIT, `LICENSE`): `CMakeLists.txt`, `LICENSE`,

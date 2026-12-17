@@ -131,8 +131,7 @@ host, the editor and the saved state would not see:
     crate-private.)
 
 Two more came from clap-validator's `param-fuzz-modulation` on Windows, which crashed the
-MC-79 (an access violation, sometimes a fail-fast abort) and never the CA-72 (the MC-79's
-`docs/decisions.md` R13):
+another instrument (an access violation, sometimes a fail-fast abort) and never the CA-72:
 
 12. **No background task holds an instance the host has destroyed.** The background thread
     upgrades its weak reference to the instance for as long as a task runs; the CLAP
@@ -151,7 +150,7 @@ MC-79 (an access violation, sometimes a fail-fast abort) and never the CA-72 (th
     host's call (`src/event_loop/background_thread.rs`). It now skips the task.
 
 One more came from a report: the CA-72's switches and buttons did nothing in Cubase 15 on
-Windows 11 (2026-10-07; the CA-72's `docs/decisions.md` R36, its change 12; K4 here):
+Windows 11 (2026-10-07; the CA-72's `docs/decisions.md` R36, its change 12):
 
 14. **An edit made in the editor while the host processes audio is held, not left to the
     host.** While the host was processing, `raw_set_parameter_normalized` left the value
@@ -218,8 +217,7 @@ Windows 11 (2026-10-07; the CA-72's `docs/decisions.md` R36, its change 12; K4 h
     `crates/plugin-kit-learn/tests/vst3_host.rs` answers the view's request at once both ways
     and, on Linux, delivers a refusal through the actual run-loop socket.
 
-From the CA-72's 0.2.6 to 0.2.8 (2026-10-18 and 19; the kit's `docs/decisions.md`
-K-CA72-0.2.8), its changes 15 and 16, here 18 and 19:
+From the CA-72's 0.2.6 to 0.2.8 (2026-10-18 and 19), its changes 15 and 16, here 18 and 19:
 
 18. **A remote wrapper can opt out of native-window occlusion** (the CA-72's
     R-AU-REMOTE-VISIBILITY). The additive `GuiContext::native_window_occlusion_reliable()`
@@ -246,11 +244,11 @@ K-CA72-0.2.8), its changes 15 and 16, here 18 and 19:
     fails with the two mapped as before.
 
 Three more from the CA-72's 0.2.2 to 0.2.8 that changed the production standalone (16) without
-a number of their own there (`docs/decisions.md` K-CA72-0.2.8):
+a number of their own there:
 
 20. **A standalone panic's token reaches the instrument with its block.** The kit's
     `plugin-kit-standalone` captures a tagged PANIC's token with the block's panic
-    (`AudioProcessor::panic_token`, K-PANIC-TOKEN), but this adapter dropped it, so an
+    (`AudioProcessor::panic_token`), but this adapter dropped it, so an
     instrument could not tell which of its editor's PANIC requests a block's reset answered.
     The adapter now keeps the token given for the next block and offers it, with that block's
     panic only, through the additive `ProcessContext::standalone_panic_token()` (None in every
@@ -300,7 +298,7 @@ a number of their own there (`docs/decisions.md` K-CA72-0.2.8):
     offline rendering", its R-REFERENCE-AUDIO, 2026-10-21). `util::with_flush_to_zero` runs a
     closure under the wrappers' own scoped flush-to-zero guard (`wrapper::util::ScopedFtz`,
     which `process_wrapper` takes), restoring the calling thread's mode afterwards, so that a
-    plug-in's render made with no host (an agent's, a test's) gives the samples a host's
+    plug-in's render made with no host (a tool's, a test's) gives the samples a host's
     `process` call would. It leaves out `process_wrapper`'s `assert_no_alloc`: an offline
     renderer allocates its output. The live wrappers' processing is unchanged. `src/util.rs`:
     `offline_work_is_flushed_to_zero_and_the_threads_mode_put_back` (a subnormal result flushed

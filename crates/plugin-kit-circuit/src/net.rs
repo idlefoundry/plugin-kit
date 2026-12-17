@@ -145,12 +145,12 @@ pub struct Opts {
     /// Nodes held at fixed voltages (an `.ic` while the operating point is found), by name:
     /// they are inputs too.
     pub held: Vec<String>,
-    /// The panel pots as conductances the knobs set in real time (D41), not fixed resistors.
+    /// The panel pots as conductances the knobs set in real time, not fixed resistors.
     pub live_pots: bool,
     /// SPICE's `rshunt` from every node to ground, ohm, as an instrument's netlists write it
-    /// (the TR-808's [`sim::RSHUNT`], the default); `None` for netlists without one.
+    /// ([`sim::RSHUNT`], the default); `None` for netlists without one.
     pub rshunt: Option<f64>,
-    /// Transistors modelled behaviourally (D58), by (section, refdes): their junctions so many
+    /// Transistors modelled behaviourally, by (section, refdes): their junctions so many
     /// times softer, matched at so much current (`BjtP::soft`).
     pub soft: Vec<(String, String, f64, f64)>,
 }
@@ -386,7 +386,7 @@ impl Net {
             match &p.kind {
                 Kind::R(r) | Kind::Link(r) => b.cond(nodes[0], nodes[1], 1.0 / r),
                 Kind::Pot { r, taper, pos } if opts.live_pots => {
-                    // Each section a conductance the knob sets in real time (D41); a section
+                    // Each section a conductance the knob sets in real time; a section
                     // whose ends are one node, or one end of which is open, does nothing and is
                     // left out.
                     let (up, lo) = sim::pot_halves(*r, taper.frac(*pos));

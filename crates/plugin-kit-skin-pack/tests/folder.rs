@@ -343,7 +343,7 @@ fn a_pack_for_another_plug_in_or_with_the_makers_id_is_refused() {
         dir.path(),
         "skin.toml",
         manifest("CC0-1.0", "")
-            .replace("plugin = \"ca-72\"", "plugin = \"ca-74\"")
+            .replace("plugin = \"ca-72\"", "plugin = \"if-20\"")
             .as_bytes(),
     );
     rejected(dir.path(), "manifest.plugin");
@@ -486,7 +486,7 @@ fn a_pack_needing_a_later_plugin_says_so() {
             .any(|f| f.message.contains("9.0.0 or newer")),
         "{r}"
     );
-    assert!(with("ca-74 >= 0.1.0", Some("0.2.4")).is_err());
+    assert!(with("if-20 >= 0.1.0", Some("0.2.4")).is_err());
     assert!(with("ca-72 0.4", Some("0.2.4")).is_err());
     // Where no plug-in is (a marketplace's tools), the version is not checked.
     assert!(with("ca-72 >= 9.0.0", None).is_ok());

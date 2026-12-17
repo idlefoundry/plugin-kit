@@ -88,7 +88,7 @@ fn the_slots_cap_the_runs_at_once() {
     );
 }
 
-/// A machine's `count` file sets its slots (the idle Windows machine's 12); a missing, empty,
+/// A machine's `count` file sets its slots (12, say, on an idle workstation); a missing, empty,
 /// zero, too large or unreadable count leaves the default.
 #[test]
 fn a_machines_count_file_sets_its_slots() {

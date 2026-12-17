@@ -1,4 +1,4 @@
-//! The shared TOML preset library, from the CA-72's R10 and R18 and the CA-74's
+//! The shared TOML preset library, from the CA-72's R10 and R18 and Highstead's
 //! diverged library. Factory sounds are supplied by the plug-in and never written.
 //! User sounds live in `Idle Foundry/<name>/Presets`, beside `settings.toml` in
 //! the plug-in's directory. `IDLE_FOUNDRY_SHARED` overrides the shared root.

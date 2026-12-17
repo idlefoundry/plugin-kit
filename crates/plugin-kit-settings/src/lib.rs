@@ -1,5 +1,5 @@
 //! Computer settings beside the shared preset library, from the CA-72's R48, R51
-//! and R54 and its later per-key transactions, also used by the CA-74.
+//! and R54 and its later per-key transactions, also used by Highstead.
 //!
 //! A caller interprets its own keys and supplies its defaults. [`Settings::change`]
 //! reads again under a file lock, changes only the chosen keys and replaces a whole

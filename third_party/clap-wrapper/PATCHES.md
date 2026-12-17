@@ -89,7 +89,7 @@ R-AU-PITCH-BEND), in `src/detail/auv2/process.cpp`:
    turned pitch bend into a channel-wide `CLAP_NOTE_EXPRESSION_TUNING` whenever the plugin
    preferred typed CLAP notes, even when its port also took raw MIDI. nih-plug turns that
    expression into `PolyTuning`, which an instrument following `MidiPitchBend` (the CA-72's,
-   the CA-74's) never reads: in GarageBand and Logic the wheel did nothing, and the conversion
+   Highstead's) never reads: in GarageBand and Logic the wheel did nothing, and the conversion
    fixed its range at two semitones instead of the instrument's own MIDI BEND RANGE.
    `ProcessAdapter::addMIDIEvent` now keeps the MIDI bytes when a CLAP-preferred port also
    supports MIDI or MPE; a CLAP-only port keeps the tuning. Notes, pressure and the other

@@ -4,9 +4,9 @@
 //!
 //! Node names: a name written with a leading `@` is global (a rail, ground's `0`, or a net that
 //! sections share); every other name is local to its section and is written with the section's
-//! prefix (`q46b` in section `sd` is `sd_q46b`). `0` is always ground. From the TR-808's
-//! `olifant-circuit` (`part.rs`), unchanged but for the section and what is that instrument's
-//! own (K-CIRCUIT).
+//! prefix (`q46b` in section `sd` is `sd_q46b`). `0` is always ground. From the first
+//! instrument on the engine, unchanged but for the section and what is that instrument's
+//! own.
 
 use serde::{Deserialize, Serialize};
 

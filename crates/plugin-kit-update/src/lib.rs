@@ -1,6 +1,5 @@
-//! The update check, made when the user asks (`docs/decisions.md` K3; the CA-72's R27, where its
-//! owner chose a check made when the user asks, and a DOWNLOAD that opens the installer in the
-//! browser). A plug-in shows it in its presets' drawer: its name and version and CHECK FOR
+//! The update check, made when the user asks (the CA-72's R27: a check made only when the
+//! user asks, and a DOWNLOAD that opens the installer in the browser). A plug-in shows it in its presets' drawer: its name and version and CHECK FOR
 //! UPDATES. A press asks GitHub's API for the plug-in's repository's latest release through the
 //! system's curl (nothing here links network code of its own), which writes the answer into a
 //! file of the check's. The editor looks each frame whether curl has finished ([`Update::tick`]),

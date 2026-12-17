@@ -1,5 +1,5 @@
 //! Typed values without a parameter, unit or drawn field. From the CA-72's R52 and
-//! R-KNOB-ENTRY and the CA-74's `editor::entry`. The adapter decides which controls
+//! R-KNOB-ENTRY and Highstead's `editor::entry`. The adapter decides which controls
 //! take values, translates keys and applies one returned value through its host.
 
 use crate::text::{TextEdit, TextField};

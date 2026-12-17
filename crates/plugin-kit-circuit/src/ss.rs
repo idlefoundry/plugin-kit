@@ -130,7 +130,7 @@ impl System {
     /// operating point joins `C`, the exact linear part. Without (the default), every junction
     /// and transit charge stays whole in its device, conserved step by step: a node that only
     /// junctions hold then has no fast mode against a conducting device, which a first-order
-    /// hold of that device's current would make ring (the hand clap's Q69 and D68, which charge
+    /// hold of that device's current would make ring (a transistor and a diode that charge
     /// 1 uF from such a node).
     pub fn with_options(
         net: &Net,
@@ -397,8 +397,8 @@ fn descriptor_to_ode(c: &Mat, g: &Mat, w: &Mat, y: &Mat) -> (Mat, Mat, Mat, Mat,
     let g_ad = tat.mul(&gtd);
     let g_aa = tat.mul(&gta);
     let lu = Lu::new(&g_aa);
-    // A network whose every unknown has a capacitor has no algebraic part (K-CIRCUIT: the
-    // TR-808's networks always had one, so this guard changes none of them).
+    // A network whose every unknown has a capacitor has no algebraic part (the first
+    // instrument's networks always had one, so this guard changes none of them).
     assert!(na == 0 || lu.rcond > 0.0, "the algebraic part is singular");
     // G_aa⁻¹ G_ad and G_aa⁻¹ T_aᵀ.
     let gi_gad = lu.solve_mat(&g_ad);

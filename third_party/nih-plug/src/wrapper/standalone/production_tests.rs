@@ -70,7 +70,7 @@ fn run(processor: &mut Processor<Probe>, panic: bool, frames: usize, right: usiz
 
 /// The token captured with a panic reaches the instrument with that block alone: not a block
 /// without the panic, not the next block, and not past a block the adapter rejected (the
-/// kit's K-PANIC-TOKEN; the CA-72's e43d39c).
+/// CA-72's e43d39c).
 #[test]
 fn a_panics_token_reaches_the_instrument_with_its_own_block_alone() {
     let seen = Seen::default();

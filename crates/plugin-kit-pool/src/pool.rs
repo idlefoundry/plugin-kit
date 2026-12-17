@@ -1,5 +1,5 @@
-//! A plug-in's voices on worker threads of its own (the CA-72's decisions.md R11, the MC-79's
-//! R6): the host's audio thread and the pool's workers share each run of samples' voices, every
+//! A plug-in's voices on worker threads of its own (the CA-72's decisions.md
+//! R11): the host's audio thread and the pool's workers share each run of samples' voices, every
 //! voice played whole by one of them, and the host's thread sums them in the voices' order, so
 //! the output is the same to the bit as with every voice on the host's thread.
 //!
@@ -22,7 +22,7 @@
 //! voice again meanwhile), leaves the voice as it is. The mark of the run a voice last played
 //! for is written only by the worker holding the voice, so a late worker cannot overwrite a
 //! later run's, and the audio thread counts a voice played only once it is both marked and let
-//! go (the MC-79's R6).
+//! go.
 //!
 //! The workers are started off the audio thread ([`crate::Crew`]) and made audio threads at
 //! once: `plugin_kit_rt::promote` (on macOS the time-constraint policy for the host's block
@@ -52,14 +52,13 @@ const FAILED: u64 = 1 << 63;
 const CLOSED: u64 = 1 << 16;
 
 /// How long an idle worker spins for the next run before it parks: 50 µs, not 200 (the CA-72's
-/// R-SPIN; the MC-79's R30 found its workers' 200 µs spins taking a host's engine threads'
+/// R-SPIN; another instrument found its workers' 200 µs spins taking a host's engine threads'
 /// time). A block's runs follow each other within microseconds, so 50 µs still catches them.
 pub const SPIN: Duration = Duration::from_micros(50);
 
 /// The share of the block's period a block's work interval declares its work is to be done in
 /// (macOS): half, well within the voices' deadline. Declared at the whole period, the system's
-/// performance controller slowed the workers to finish just by its end (the CA-72's R27, the
-/// MC-79's R13).
+/// performance controller slowed the workers to finish just by its end (the CA-72's R27).
 const INTERVAL: f64 = 0.5;
 
 /// A voice as the plug-in and the workers share it.
@@ -667,9 +666,9 @@ fn work<V: Play>(b: &Board<V>, period: Option<Duration>, driver: bool) {
 /// priority (15; in a host of the real-time class, 22: `priority::relative_for`) outside
 /// MMCSS, below a host's own audio and engine threads (MMCSS's "Pro Audio",
 /// 24 to 26 in Cubase). In MMCSS at 26 the workers took the processor from Cubase's engine
-/// threads, pinned to the same performance cores, and its blocks ended late (the MC-79's R30);
-/// with four instances at UNISON 4 the dropouts went from 0 to 2 a run in MMCSS to none at 15
-/// (K-POOL). A measurement may put them back in MMCSS (`PLUGIN_KIT_WORKER_PRIORITY=mmcss`, read
+/// threads, pinned to the same performance cores, and its blocks ended late;
+/// with four instances at UNISON 4 the dropouts went from 0 to 2 a run in MMCSS to none at 15.
+/// A measurement may put them back in MMCSS (`PLUGIN_KIT_WORKER_PRIORITY=mmcss`, read
 /// once).
 mod priority {
     use std::time::Duration;

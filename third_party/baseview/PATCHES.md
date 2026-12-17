@@ -108,8 +108,8 @@ And one for macOS, in `src/macos/view.rs` (the CA-72's `docs/decisions.md` R56, 
    Windows) presses POLY with no move before it; without this change nothing is set.
 
 6. **A focused editor that holds the keyboard gets Escape before the host does** (in
-   `src/win/escape.rs` and `src/win/window.rs`, 2026-10-11, the CA-74's). In REAPER
-   7.82, CLAP, Escape closed the CA-74's FX window with QUALITY's menu, settings, or a readout
+   `src/win/escape.rs` and `src/win/window.rs`, 2026-10-11, Highstead's). In REAPER
+   7.82, CLAP, Escape closed Highstead's FX window with QUALITY's menu, settings, or a readout
    edit open. The existing dialog answer was already `0x87` (`DLGC_WANTALLKEYS` and the other
    flags), and the baseline window-procedure trace showed neither an Escape message nor a
    dialog-code query before the host closed the window. Changing that answer cannot fix a
@@ -131,7 +131,7 @@ And one for macOS, in `src/macos/view.rs` (the CA-72's `docs/decisions.md` R56, 
    Three native Windows tests cover retrieval, peeking, focus, idle Escape, Space, multiple
    editors, destruction inside the handler and destruction after thread-local teardown.
    Disabling hook registration makes the two retrieval tests fail; all three pass with it.
-   The renamed Highstead ESC build passed REAPER 7.82 CLAP menu and readout Escape, Enter and
+   Highstead's build with this change passed REAPER 7.82 CLAP menu and readout Escape, Enter and
    Backspace; idle Escape closes the FX window and Space controls transport, as in its VST3.
    REAPER VST3 menu Escape and readout typing, and Cubase Pro 15 VST3 menu Escape also passed.
    The manifest enables winapi's `processthreadsapi` for the GUI thread ID and allows upstream's
@@ -266,7 +266,7 @@ And one more for Linux, in `src/x11/window.rs` and `src/x11/window_identity.rs` 
 `db7e20a`, 2026-10-27):
 
 13. **On X11, a window of its own tells the window manager its size.** The window had no
-   `WM_NORMAL_HINTS`, so a tiling window manager sized it as it liked. On Omarchy (Hyprland
+   `WM_NORMAL_HINTS`, so a tiling window manager sized it as it liked. On Hyprland (Arch Linux,
    with XWayland, a 2560 × 1600 screen at 1.6) the CA-72's standalone was tiled to 2522 × 1520
    pixels around an editor of 2048 × 1170: the panel in the top left corner, black to the right
    and below. Floated by hand, it took a size Hyprland chose, 1251 × 1520, cutting the panel
@@ -282,16 +282,15 @@ And one more for Linux, in `src/x11/window.rs` and `src/x11/window_identity.rs` 
    request; a resize under Hyprland (the drawer, PANEL, the grip) still needs a graphical check.
 
 And one more for Linux, in `src/x11/key_repeat.rs`, `src/x11/event_loop.rs`,
-`src/x11/xcb_connection.rs`, `src/x11/window.rs` and `src/window.rs` (`docs/decisions.md`
-K-X11-REPEAT, 2026-10-28):
+`src/x11/xcb_connection.rs`, `src/x11/window.rs` and `src/window.rs` (2026-10-28):
 
 14. **On X11, a held key is one press, its repeats presses marked `repeat`, and one release.** The
    X server repeats a held key itself (after its delay, some 25 or 40 times a second) and by
    default sends each repeat as a release and a press; baseview marked no X11 key event as a
    repeat (`repeat: false` in `src/x11/keyboard.rs`). So a handler was told the key was let go
-   and struck again with each: Malleator's and the CA-72's typed notes were let go and struck
-   again while held, and their Z and X stepped through the octaves (Malleator's
-   `docs/decisions.md` R35, which first worked round it with a grace period in the plug-in).
+   and struck again with each: the CA-72's typed notes, and another instrument's, were let go
+   and struck again while held, and their Z and X stepped through the octaves (the other
+   instrument first worked round it with a grace period in the plug-in).
    macOS (`isARepeat`) and Windows (`WM_KEYDOWN`'s previous-state bit, with no `WM_KEYUP`
    between repeats) were already right. Now:
    - each window's connection asks for XKB's detectable auto-repeat
@@ -333,7 +332,7 @@ K-X11-REPEAT, 2026-10-28):
    turned off again on baseview's own connection (the fallback, on a real server), and
    `losing_the_focus_forgets_the_keys_down` (a window of its own given the focus, taken away and
    given back while A is held: Xvfb, no window manager). On Xvfb and on XWayland (Hyprland,
-   Omarchy 4.0.6): 1 press, 24 repeats and 1 release where before there were 25 releases and 25
+   Arch Linux): 1 press, 24 repeats and 1 release where before there were 25 releases and 25
    presses, each unmarked; with the event loop's pairing taken out, the first still passes (the
    flag alone) and the second fails (25 pairs again).
 
@@ -342,13 +341,13 @@ K-X11-REPEAT, 2026-10-28):
    before each frame it was 0, and the loop went round without sleeping, about 1 ms of every
    15 ms frame (6.7 % of a core a loop). It is now rounded up to the next whole millisecond. A
    frame can be up to 1 ms later than it was, and the loop's pacing (`last_frame` kept to the
-   schedule) keeps frames every 15 ms on average, as before. Malleator's R46 part 2 found it:
+   schedule) keeps frames every 15 ms on average, as before. An instrument's profile found it:
    its application at idle with the window open fell from 16.8 % of a core to 4.9 % with audio
    running, and from 13.1 % to 0.7 % with no devices. It has two such loops, its own window and
    the editor's. Instructions a second fell 847 → 412 M and 507 → 44 M.
 
 16. **On X11, embedded editors are told when their keyboard leaves and returns**
-   (K-X11-FOCUS-OUT, Malleator R63, 2026-10-29). Change 14 selected `FOCUS_CHANGE`, but
+   (2026-10-29). Change 14 selected `FOCUS_CHANGE`, but
    notified only top-level handlers and rejected `NotifyPointer`. When a host has focus,
    its child under the pointer receives keys and `FocusOut(Normal, Pointer)` as focus
    moves to another top-level window; when the child has explicit focus it receives
@@ -366,12 +365,12 @@ K-X11-REPEAT, 2026-10-28):
    pointer crossings with implicit and explicit focus. It failed before (both missing
    `Unfocused`, both missing `Focused`, implicit pointer leave missing), and passes now.
    The existing top-level focus and both detectable/fallback repeat tests pass too:
-   one press, 24 repeats and one release. Malleator's real-editor test also failed before
+   one press, 24 repeats and one release. An instrument's real-editor test also failed before
    (`held note was not released: []`); the fix belongs here, its existing release path works.
 
-   **Item 16 addendum (2026-10-29, Malleant R68):** the intermittent apparent Escape
+   **Item 16 addendum (2026-10-29):** the intermittent apparent Escape
    loss was queued X11 image presentation, not focus/key delivery. See softbuffer PATCHES
-   item 3 (K-X11-PRESENT). This branch retains item 16 unchanged; its focus and repeat tests
+   item 3. Item 16 is unchanged by it; its focus and repeat tests
    still pass.
 
 Upstream's master has since rewritten the Windows backend and the handler's interface; to

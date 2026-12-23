@@ -3,9 +3,12 @@
 //! Exercises `nih_plug`'s CLAP wrapper directly (via `nih_export_clap!`) across:
 //! - All `FloatRange` variants (`Linear`, `Skewed`, `SymmetricalSkewed`, `Reversed`) plus stepped
 //!   integer, boolean, and enum parameters.
-//! - `CLAP_EVENT_PARAM_VALUE` and `CLAP_EVENT_PARAM_MOD` carrying `NaN`, `+Inf`, `-Inf`, and
-//!   `f64::MAX` (which overflows `f32` to `+Inf`), in both audio `process()` and stopped/inactive
-//!   `clap_plugin_params::flush()`.
+//! - `CLAP_EVENT_PARAM_VALUE` and `CLAP_EVENT_PARAM_MOD` carrying `NaN`, `+Inf`, `-Inf`, `±1e300`,
+//!   and `f64::MAX` (which overflow `f32` to `±Inf`), in both audio `process()` and
+//!   stopped/inactive `clap_plugin_params::flush()`.
+//! - Saturated modulation (`VALUE 0.75 -> MOD +0.5 -> VALUE 0.875 -> MOD 0 == 0.875`) across
+//!   active `process()`, inactive `params.flush()`, and fresh `state.load`.
+//! - `ParamSetter::set_parameter()` rejecting non-finite plain floats before range normalization.
 //! - `clap_plugin_state::save` (confirming zero `"null"` fields in JSON) -> fresh instance
 //!   `clap_plugin_state::load == true` with exact restoration of the last valid finite values.
 //! - Strict `0/0/0` real-time heap allocation checks (`CountingAlloc`) across 512, 513, and 1,025
@@ -578,7 +581,14 @@ fn clap_nonfinite_events_rejected_in_process_and_inactive_flush_with_clean_state
     for &id in &[
         lin_id, skew_id, sym_id, rev_id, steps_id, bypass_id, mode_id,
     ] {
-        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, f64::MAX] {
+        for bad in [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            1e300,
+            -1e300,
+            f64::MAX,
+        ] {
             bad_events.push(param_value_ev(0, id, bad));
             bad_events.push(param_mod_ev(0, id, bad));
         }
@@ -598,15 +608,19 @@ fn clap_nonfinite_events_rejected_in_process_and_inactive_flush_with_clean_state
     let process_bad = vec![
         param_value_ev(0, lin_id, f64::NAN),
         param_mod_ev(4, lin_id, f64::INFINITY),
+        param_value_ev(6, lin_id, 1e300),
+        param_mod_ev(7, lin_id, -1e300),
         param_value_ev(8, skew_id, f64::NEG_INFINITY),
         param_mod_ev(12, skew_id, f64::NAN),
         param_value_ev(16, sym_id, f64::INFINITY),
         param_mod_ev(20, sym_id, f64::NEG_INFINITY),
         param_value_ev(24, rev_id, f64::NAN),
         param_mod_ev(28, rev_id, f64::MAX),
+        param_value_ev(30, rev_id, -1e300),
         param_value_ev(32, steps_id, f64::NAN),
         param_mod_ev(36, bypass_id, f64::NAN),
         param_value_ev(40, mode_id, f64::INFINITY),
+        param_mod_ev(44, mode_id, 1e300),
     ];
     inst.process_block(&mut in_l, &mut in_r, &mut out_l, &mut out_r, &process_bad);
     assert!(out_l.iter().all(|s| s.is_finite()));
@@ -619,7 +633,14 @@ fn clap_nonfinite_events_rejected_in_process_and_inactive_flush_with_clean_state
     // Also verify value_to_text / text_to_value reject non-finite inputs
     let ext = inst.params_ext();
     let mut buf = [0 as c_char; 64];
-    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, f64::MAX] {
+    for bad in [
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        1e300,
+        -1e300,
+        f64::MAX,
+    ] {
         // SAFETY: `buf` is valid for 64 bytes.
         assert!(!unsafe {
             (ext.value_to_text.expect("v2t"))(inst.plugin, lin_id, bad, buf.as_mut_ptr(), 64)
@@ -680,8 +701,8 @@ fn zero_rt_allocations_across_512_513_and_1025_events_with_nonfinite_injection()
     inst.process_block(&mut in_l, &mut in_r, &mut out_l, &mut out_r, &warm);
 
     for valid_count in [512usize, 513, 1_025] {
-        // Build mixed valid + non-finite PARAM_VALUE & PARAM_MOD list before entering RT scope.
-        let mut events = Vec::with_capacity(valid_count + 6);
+        // Build mixed valid + non-finite/overflowing PARAM_VALUE & PARAM_MOD list before RT scope.
+        let mut events = Vec::with_capacity(valid_count + 9);
         let half = valid_count / 2;
         for i in 0..half {
             let t = (i % 64) as u32;
@@ -690,6 +711,8 @@ fn zero_rt_allocations_across_512_513_and_1025_events_with_nonfinite_injection()
         }
         events.push(param_value_ev(32, lin_id, f64::NAN));
         events.push(param_mod_ev(32, lin_id, f64::INFINITY));
+        events.push(param_value_ev(32, lin_id, 1e300));
+        events.push(param_mod_ev(32, lin_id, -1e300));
         for i in half..valid_count {
             let t = (i % 64) as u32;
             let v = (i as f64 / valid_count as f64).clamp(0.0, 1.0);
@@ -698,6 +721,8 @@ fn zero_rt_allocations_across_512_513_and_1025_events_with_nonfinite_injection()
         events.push(param_value_ev(63, lin_id, f64::NEG_INFINITY));
         events.push(param_mod_ev(63, lin_id, f64::NAN));
         events.push(param_value_ev(63, lin_id, f64::MAX));
+        events.push(param_value_ev(63, lin_id, -1e300));
+        events.push(param_mod_ev(63, lin_id, 1e300));
         events.sort_by_key(|ev| {
             // SAFETY: both union variants start with `clap_event_header`.
             unsafe { ev.value.header.time }
@@ -723,13 +748,15 @@ fn zero_rt_allocations_across_512_513_and_1025_events_with_nonfinite_injection()
         unsafe { ((*inst.plugin).on_main_thread.expect("on_main_thread"))(inst.plugin) };
 
         // Measure stopped/inactive params.flush() (events carry time = 0 when inactive)
-        let mut flush_events = Vec::with_capacity(valid_count + 6);
+        let mut flush_events = Vec::with_capacity(valid_count + 9);
         for i in 0..half {
             let v = (i as f64 / valid_count as f64).clamp(0.0, 1.0);
             flush_events.push(param_value_ev(0, lin_id, v));
         }
         flush_events.push(param_value_ev(0, lin_id, f64::NAN));
         flush_events.push(param_mod_ev(0, lin_id, f64::INFINITY));
+        flush_events.push(param_value_ev(0, lin_id, 1e300));
+        flush_events.push(param_mod_ev(0, lin_id, -1e300));
         for i in half..valid_count {
             let v = (i as f64 / valid_count as f64).clamp(0.0, 1.0);
             flush_events.push(param_value_ev(0, lin_id, v));
@@ -737,6 +764,8 @@ fn zero_rt_allocations_across_512_513_and_1025_events_with_nonfinite_injection()
         flush_events.push(param_value_ev(0, lin_id, f64::NEG_INFINITY));
         flush_events.push(param_mod_ev(0, lin_id, f64::NAN));
         flush_events.push(param_value_ev(0, lin_id, f64::MAX));
+        flush_events.push(param_value_ev(0, lin_id, -1e300));
+        flush_events.push(param_mod_ev(0, lin_id, 1e300));
 
         inst.stop_and_deactivate();
         let ((), flush_counts) = track(|| {
@@ -761,5 +790,253 @@ fn zero_rt_allocations_across_512_513_and_1025_events_with_nonfinite_injection()
         );
 
         inst.activate_and_start(64);
+    }
+}
+
+#[test]
+fn saturated_modulation_preserves_valid_automation_in_process_flush_and_state() {
+    let mut inst = RawClapInstance::create();
+    let params = inst.param_ids();
+    let id_of = |name: &str| {
+        params
+            .iter()
+            .find(|(n, _)| n == name)
+            .expect("param exists")
+            .1
+    };
+
+    let lin_id = id_of("Linear");
+    let steps_id = id_of("Steps");
+    let bypass_id = id_of("Bypass");
+    let mode_id = id_of("Mode");
+
+    // 1) Active audio process(): VALUE 0.75 -> MOD +0.5 -> VALUE 0.875 -> MOD 0 == 0.875
+    inst.activate_and_start(64);
+    let mut in_l = [0.25_f32; 64];
+    let mut in_r = [0.25_f32; 64];
+    let mut out_l = [0.0_f32; 64];
+    let mut out_r = [0.0_f32; 64];
+
+    let mut saturate_and_update = vec![
+        param_value_ev(0, lin_id, 0.75),
+        param_mod_ev(4, lin_id, 0.5),
+        param_value_ev(8, lin_id, 0.875),
+        // Same saturation scenario for IntParam (0..=7), BoolParam (0..=1), and EnumParam (0..=2)
+        param_value_ev(0, steps_id, 5.0),
+        param_mod_ev(4, steps_id, 5.0),
+        param_value_ev(8, steps_id, 6.0),
+        param_value_ev(0, bypass_id, 0.0),
+        param_mod_ev(4, bypass_id, 1.0),
+        param_value_ev(8, bypass_id, 1.0),
+        param_value_ev(0, mode_id, 1.0),
+        param_mod_ev(4, mode_id, 2.0),
+        param_value_ev(8, mode_id, 2.0),
+    ];
+    saturate_and_update.sort_by_key(|ev| {
+        // SAFETY: both union variants start with `clap_event_header`.
+        unsafe { ev.value.header.time }
+    });
+    inst.process_block(
+        &mut in_l,
+        &mut in_r,
+        &mut out_l,
+        &mut out_r,
+        &saturate_and_update,
+    );
+
+    // While modulation is still saturated, `get_value` reports the saturated modulated value
+    // (1.0, 7.0, 1.0, 2.0), while `state.save` MUST persist the updated unmodulated base values
+    // (0.875, 6.0, 1.0, 2.0), not the stale pre-update values!
+    assert!((inst.get_value(lin_id) - 1.0).abs() < 1e-6);
+    assert!((inst.get_value(steps_id) - 7.0).abs() < 1e-6);
+    assert!((inst.get_value(bypass_id) - 1.0).abs() < 1e-6);
+    assert!((inst.get_value(mode_id) - 2.0).abs() < 1e-6);
+
+    let saved_while_mod = inst.save_state();
+    let fresh_while_mod = RawClapInstance::create();
+    assert!(fresh_while_mod.load_state(&saved_while_mod));
+    assert!((fresh_while_mod.get_value(lin_id) - 0.875).abs() < 1e-6);
+    assert!((fresh_while_mod.get_value(steps_id) - 6.0).abs() < 1e-6);
+    assert!((fresh_while_mod.get_value(bypass_id) - 1.0).abs() < 1e-6);
+    assert!((fresh_while_mod.get_value(mode_id) - 2.0).abs() < 1e-6);
+
+    // Clear modulation back to 0.0 during active process()
+    let clear_mod = vec![
+        param_mod_ev(0, lin_id, 0.0),
+        param_mod_ev(0, steps_id, 0.0),
+        param_mod_ev(0, bypass_id, 0.0),
+        param_mod_ev(0, mode_id, 0.0),
+    ];
+    inst.process_block(&mut in_l, &mut in_r, &mut out_l, &mut out_r, &clear_mod);
+    assert!((inst.get_value(lin_id) - 0.875).abs() < 1e-6);
+    assert!((inst.get_value(steps_id) - 6.0).abs() < 1e-6);
+    assert!((inst.get_value(bypass_id) - 1.0).abs() < 1e-6);
+    assert!((inst.get_value(mode_id) - 2.0).abs() < 1e-6);
+
+    // 2) Stopped/inactive params.flush(): VALUE 0.75 -> MOD +0.5 -> VALUE 0.875 -> MOD 0 == 0.875
+    inst.stop_and_deactivate();
+    let flush_seq = vec![
+        param_value_ev(0, lin_id, 0.75),
+        param_mod_ev(0, lin_id, 0.5),
+        param_value_ev(0, lin_id, 0.875),
+        param_mod_ev(0, lin_id, 0.0),
+        param_value_ev(0, steps_id, 4.0),
+        param_mod_ev(0, steps_id, 6.0),
+        param_value_ev(0, steps_id, 5.0),
+        param_mod_ev(0, steps_id, 0.0),
+        param_value_ev(0, bypass_id, 0.0),
+        param_mod_ev(0, bypass_id, 1.0),
+        param_value_ev(0, bypass_id, 1.0),
+        param_mod_ev(0, bypass_id, 0.0),
+        param_value_ev(0, mode_id, 0.0),
+        param_mod_ev(0, mode_id, 2.0),
+        param_value_ev(0, mode_id, 1.0),
+        param_mod_ev(0, mode_id, 0.0),
+    ];
+    inst.flush(&flush_seq);
+    assert!((inst.get_value(lin_id) - 0.875).abs() < 1e-6);
+    assert!((inst.get_value(steps_id) - 5.0).abs() < 1e-6);
+    assert!((inst.get_value(bypass_id) - 1.0).abs() < 1e-6);
+    assert!((inst.get_value(mode_id) - 1.0).abs() < 1e-6);
+
+    let saved_after_flush = inst.save_state();
+    let fresh_after_flush = RawClapInstance::create();
+    assert!(fresh_after_flush.load_state(&saved_after_flush));
+    assert!((fresh_after_flush.get_value(lin_id) - 0.875).abs() < 1e-6);
+    assert!((fresh_after_flush.get_value(steps_id) - 5.0).abs() < 1e-6);
+    assert!((fresh_after_flush.get_value(bypass_id) - 1.0).abs() < 1e-6);
+    assert!((fresh_after_flush.get_value(mode_id) - 1.0).abs() < 1e-6);
+}
+
+#[test]
+fn param_setter_rejects_nonfinite_plain_values_preserving_prior_value() {
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicU32, AtomicUsize};
+
+    struct RecordingGuiContext {
+        calls: AtomicUsize,
+        last_normalized: AtomicU32,
+    }
+
+    impl GuiContext for RecordingGuiContext {
+        fn plugin_api(&self) -> PluginApi {
+            PluginApi::Clap
+        }
+
+        fn request_resize(&self) -> bool {
+            false
+        }
+
+        unsafe fn raw_begin_set_parameter(&self, _param: ParamPtr) {}
+
+        unsafe fn raw_set_parameter_normalized(&self, _param: ParamPtr, normalized: f32) {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            self.last_normalized
+                .store(normalized.to_bits(), Ordering::Relaxed);
+        }
+
+        unsafe fn raw_end_set_parameter(&self, _param: ParamPtr) {}
+
+        fn get_state(&self) -> PluginState {
+            PluginState {
+                version: String::new(),
+                params: BTreeMap::new(),
+                fields: BTreeMap::new(),
+            }
+        }
+
+        fn set_state(&self, _state: PluginState) {}
+    }
+
+    let cases: [(&str, FloatParam, f32, f32); 4] = [
+        (
+            "linear",
+            FloatParam::new("Linear", 0.5, FloatRange::Linear { min: 0.0, max: 1.0 }),
+            0.375,
+            0.625,
+        ),
+        (
+            "skewed",
+            FloatParam::new(
+                "Skewed",
+                1000.0,
+                FloatRange::Skewed {
+                    min: 20.0,
+                    max: 20_000.0,
+                    factor: FloatRange::skew_factor(-2.0),
+                },
+            ),
+            440.0,
+            2_500.0,
+        ),
+        (
+            "symmetrical",
+            FloatParam::new(
+                "Symmetrical",
+                0.0,
+                FloatRange::SymmetricalSkewed {
+                    min: -12.0,
+                    max: 12.0,
+                    factor: FloatRange::skew_factor(-1.0),
+                    center: 0.0,
+                },
+            ),
+            -3.5,
+            6.25,
+        ),
+        (
+            "reversed",
+            FloatParam::new("Reversed", 25.0, FloatRange::Reversed(&REVERSED_INNER)),
+            37.5,
+            62.5,
+        ),
+    ];
+
+    for (label, param, initial, updated) in cases {
+        let ctx = RecordingGuiContext {
+            calls: AtomicUsize::new(0),
+            last_normalized: AtomicU32::new(f32::NAN.to_bits()),
+        };
+        let setter = ParamSetter::new(&ctx);
+
+        let expected_initial_norm = param.preview_normalized(initial);
+        let expected_updated_norm = param.preview_normalized(updated);
+
+        setter.begin_set_parameter(&param);
+        setter.set_parameter(&param, initial);
+        assert_eq!(ctx.calls.load(Ordering::Relaxed), 1);
+        assert!(
+            (f32::from_bits(ctx.last_normalized.load(Ordering::Relaxed)) - expected_initial_norm)
+                .abs()
+                < 1e-6,
+            "{label}: initial normalized mismatch"
+        );
+
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            setter.set_parameter(&param, bad);
+            setter.set_parameter_normalized(&param, bad);
+            assert!(
+                (f32::from_bits(ctx.last_normalized.load(Ordering::Relaxed))
+                    - expected_initial_norm)
+                    .abs()
+                    < 1e-6,
+                "{label}: non-finite {bad} corrupted last normalized value"
+            );
+        }
+        assert_eq!(
+            ctx.calls.load(Ordering::Relaxed),
+            1,
+            "{label}: non-finite values must not invoke raw_set_parameter_normalized"
+        );
+
+        setter.set_parameter(&param, updated);
+        assert_eq!(ctx.calls.load(Ordering::Relaxed), 2);
+        assert!(
+            (f32::from_bits(ctx.last_normalized.load(Ordering::Relaxed)) - expected_updated_norm)
+                .abs()
+                < 1e-6,
+            "{label}: finite update {updated} normalized mismatch"
+        );
+        setter.end_set_parameter(&param);
     }
 }

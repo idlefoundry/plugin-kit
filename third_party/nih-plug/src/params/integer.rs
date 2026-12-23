@@ -198,24 +198,30 @@ impl ParamMut for IntParam {
             (self.preview_plain(normalized_value), normalized_value)
         };
 
+        let old_unmodulated_value = self
+            .unmodulated_value
+            .swap(unmodulated_value, Ordering::Relaxed);
+        let unmodulated_changed = unmodulated_value != old_unmodulated_value;
+        if unmodulated_changed {
+            self.unmodulated_normalized_value
+                .store(unmodulated_normalized_value, Ordering::Relaxed);
+        }
+
         // REAPER spams automation events with the same value. This prevents callbacks from firing
         // multiple times. This can be problematic when they're used to trigger expensive
         // computations when a parameter changes.
         let old_value = self.value.swap(value, Ordering::Relaxed);
+        let old_normalized_value = self
+            .normalized_value
+            .swap(normalized_value, Ordering::Relaxed);
         if value != old_value {
-            self.normalized_value
-                .store(normalized_value, Ordering::Relaxed);
-            self.unmodulated_value
-                .store(unmodulated_value, Ordering::Relaxed);
-            self.unmodulated_normalized_value
-                .store(unmodulated_normalized_value, Ordering::Relaxed);
             if let Some(f) = &self.value_changed {
                 f(value);
             }
 
             true
         } else {
-            false
+            unmodulated_changed || normalized_value != old_normalized_value
         }
     }
 

@@ -189,6 +189,14 @@ impl Param for FloatParam {
     }
 
     #[inline]
+    fn preview_normalized_checked(&self, plain: Self::Plain) -> Option<f32> {
+        if !plain.is_finite() {
+            return None;
+        }
+        Some(self.range.normalize(plain))
+    }
+
+    #[inline]
     fn preview_plain(&self, normalized: f32) -> Self::Plain {
         let value = self.range.unnormalize(normalized);
         match &self.step_size {
@@ -225,24 +233,30 @@ impl ParamMut for FloatParam {
             (self.preview_plain(normalized_value), normalized_value)
         };
 
+        let old_unmodulated_value = self
+            .unmodulated_value
+            .swap(unmodulated_value, Ordering::Relaxed);
+        let unmodulated_changed = unmodulated_value != old_unmodulated_value;
+        if unmodulated_changed {
+            self.unmodulated_normalized_value
+                .store(unmodulated_normalized_value, Ordering::Relaxed);
+        }
+
         // REAPER spams automation events with the same value. This prevents callbacks from firing
         // multiple times. This can be problematic when they're used to trigger expensive
         // computations when a parameter changes.
         let old_value = self.value.swap(value, Ordering::Relaxed);
+        let old_normalized_value = self
+            .normalized_value
+            .swap(normalized_value, Ordering::Relaxed);
         if value != old_value {
-            self.normalized_value
-                .store(normalized_value, Ordering::Relaxed);
-            self.unmodulated_value
-                .store(unmodulated_value, Ordering::Relaxed);
-            self.unmodulated_normalized_value
-                .store(unmodulated_normalized_value, Ordering::Relaxed);
             if let Some(f) = &self.value_changed {
                 f(value);
             }
 
             true
         } else {
-            false
+            unmodulated_changed || normalized_value != old_normalized_value
         }
     }
 
@@ -497,5 +511,25 @@ mod tests {
         for bad_text in ["NaN", "nan", "inf", "-inf", "Infinity", "-Infinity"] {
             assert_eq!(param.string_to_normalized_value(bad_text), None);
         }
+    }
+
+    #[test]
+    fn saturated_modulation_preserves_unmodulated_automation_updates() {
+        let param = FloatParam::new("Gain", 0.5, FloatRange::Linear { min: 0.0, max: 1.0 });
+
+        assert!(param.set_normalized_value(0.75));
+        assert!(param.modulate_value(0.5));
+        assert_eq!(param.modulated_plain_value(), 1.0);
+        assert_eq!(param.unmodulated_plain_value(), 0.75);
+
+        // Effective modulated value stays saturated at 1.0, but the unmodulated base must update.
+        assert!(param.set_normalized_value(0.875));
+        assert_eq!(param.modulated_plain_value(), 1.0);
+        assert_eq!(param.unmodulated_plain_value(), 0.875);
+        assert_eq!(param.unmodulated_normalized_value(), 0.875);
+
+        assert!(param.modulate_value(0.0));
+        assert_eq!(param.modulated_plain_value(), 0.875);
+        assert_eq!(param.unmodulated_plain_value(), 0.875);
     }
 }

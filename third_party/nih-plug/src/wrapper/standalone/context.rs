@@ -136,6 +136,9 @@ impl<P: Plugin, B: Backend<P>> GuiContext for WrapperGuiContext<P, B> {
     }
 
     unsafe fn raw_set_parameter_normalized(&self, param: ParamPtr, normalized: f32) {
+        if !normalized.is_finite() {
+            return;
+        }
         self.wrapper.set_parameter(param, normalized);
 
         #[cfg(debug_assertions)]

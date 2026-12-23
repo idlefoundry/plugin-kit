@@ -344,10 +344,11 @@ Then update the commit above, and `nih_plug_xtask`'s `rev` in each plug-in's wor
     - `FloatRange::unnormalize` / `normalize` / `snap_to_step` and `IntRange::unnormalize`
       (`src/params/range.rs`) now always yield finite in-range values.
     - `FloatParam`, `IntParam`, and `BoolParam` (`src/params/float.rs`, `integer.rs`,
-      `boolean.rs`) reject non-finite values and modulation offsets without mutating atomics or
-      firing callbacks, store unmodulated base values independently of whether a saturated
-      modulated effective value changed, and `FloatParam::string_to_normalized_value` rejects
-      non-finite parsed floats.
+      `boolean.rs`, `smoothing.rs`) reject non-finite values and modulation offsets without
+      mutating atomics or firing callbacks, store unmodulated base values independently of
+      whether a saturated modulated effective value changed, only retarget their smoothers in
+      `update_smoother` when the effective modulated plain target actually changes, and
+      `FloatParam::string_to_normalized_value` rejects non-finite parsed floats.
     - `ParamSetter::set_parameter` and `ParamSetter::set_parameter_normalized`
       (`src/context/gui.rs`, via `Param::preview_normalized_checked` in `src/params.rs`) and
       `WrapperGuiContext::raw_set_parameter_normalized` (`src/wrapper/standalone/context.rs`)

@@ -285,11 +285,11 @@ impl ParamMut for FloatParam {
     }
 
     fn update_smoother(&self, sample_rate: f32, reset: bool) {
+        let target = self.modulated_plain_value();
         if reset {
-            self.smoothed.reset(self.modulated_plain_value());
-        } else {
-            self.smoothed
-                .set_target(sample_rate, self.modulated_plain_value());
+            self.smoothed.reset(target);
+        } else if self.smoothed.target() != target {
+            self.smoothed.set_target(sample_rate, target);
         }
     }
 }
@@ -531,5 +531,94 @@ mod tests {
         assert!(param.modulate_value(0.0));
         assert_eq!(param.modulated_plain_value(), 0.875);
         assert_eq!(param.unmodulated_plain_value(), 0.875);
+    }
+
+    #[test]
+    fn saturated_modulation_does_not_restart_unchanged_float_smoother_target() {
+        const SR: f32 = 48_000.0;
+        const SAMPLES_5MS: usize = 240;
+
+        // 1) Unmodulated baseline: 0.5 -> 1.0 reaches exact 1.0 on sample 240.
+        let unmod = FloatParam::new("Gain", 0.5, FloatRange::Linear { min: 0.0, max: 1.0 })
+            .with_smoother(SmoothingStyle::Linear(5.0));
+        unmod.update_smoother(SR, true);
+        assert!(unmod.set_normalized_value(1.0));
+        unmod.update_smoother(SR, false);
+        for _ in 0..(SAMPLES_5MS - 2) {
+            unmod.smoothed.next();
+        }
+        assert!(unmod.smoothed.next() < 1.0);
+        assert_eq!(unmod.smoothed.next(), 1.0);
+        assert!(!unmod.smoothed.is_smoothing());
+
+        // 2) Saturated modulation with a single base update mid-ramp:
+        //    VALUE 0.75 -> MOD +0.5 -> VALUE 0.875 at sample 120 must still hit 1.0 at sample 240.
+        let single = FloatParam::new("Gain", 0.5, FloatRange::Linear { min: 0.0, max: 1.0 })
+            .with_smoother(SmoothingStyle::Linear(5.0));
+        single.update_smoother(SR, true);
+        assert!(single.set_normalized_value(0.75));
+        single.update_smoother(SR, false);
+        assert!(single.modulate_value(0.5));
+        single.update_smoother(SR, false);
+
+        for _ in 0..120 {
+            single.smoothed.next();
+        }
+        assert!(single.set_normalized_value(0.875));
+        single.update_smoother(SR, false);
+        assert_eq!(single.smoothed.steps_left(), 120);
+
+        for _ in 120..(SAMPLES_5MS - 1) {
+            assert!(single.smoothed.next() < 1.0);
+        }
+        assert_eq!(single.smoothed.next(), 1.0);
+        assert!(!single.smoothed.is_smoothing());
+
+        // Clearing modulation drops to persisted unmodulated base 0.875.
+        assert!(single.modulate_value(0.0));
+        single.update_smoother(SR, false);
+        assert_eq!(single.modulated_plain_value(), 0.875);
+        assert_eq!(single.unmodulated_plain_value(), 0.875);
+        for _ in 0..(SAMPLES_5MS - 1) {
+            single.smoothed.next();
+        }
+        assert_eq!(single.smoothed.next(), 0.875);
+
+        // 3) Saturated modulation with repeated base updates mid-ramp AND post-convergence:
+        let repeated = FloatParam::new("Gain", 0.5, FloatRange::Linear { min: 0.0, max: 1.0 })
+            .with_smoother(SmoothingStyle::Linear(5.0));
+        repeated.update_smoother(SR, true);
+        assert!(repeated.set_normalized_value(0.75));
+        repeated.update_smoother(SR, false);
+        assert!(repeated.modulate_value(0.5));
+        repeated.update_smoother(SR, false);
+
+        let updates = [
+            (40usize, 0.80f32),
+            (80, 0.85),
+            (120, 0.90),
+            (160, 0.82),
+            (200, 0.875),
+        ];
+        let mut last = 0.0_f32;
+        for sample in 0..SAMPLES_5MS {
+            if let Some(&(_, base)) = updates.iter().find(|&&(t, _)| t == sample) {
+                assert!(repeated.set_normalized_value(base));
+                repeated.update_smoother(SR, false);
+            }
+            last = repeated.smoothed.next();
+        }
+        assert_eq!(last, 1.0);
+        assert!(!repeated.smoothed.is_smoothing());
+
+        // Post-convergence base update while still saturated must NOT restart smoothing.
+        assert!(repeated.set_normalized_value(0.92));
+        repeated.update_smoother(SR, false);
+        assert!(!repeated.smoothed.is_smoothing());
+        assert_eq!(repeated.smoothed.next(), 1.0);
+        assert!(repeated.set_normalized_value(0.875));
+        repeated.update_smoother(SR, false);
+        assert!(!repeated.smoothed.is_smoothing());
+        assert_eq!(repeated.unmodulated_plain_value(), 0.875);
     }
 }

@@ -105,7 +105,8 @@ impl Default for GuardPlugin {
                     },
                 ),
                 reversed: FloatParam::new("Reversed", 25.0, FloatRange::Reversed(&REVERSED_INNER)),
-                steps: IntParam::new("Steps", 3, IntRange::Linear { min: 0, max: 7 }),
+                steps: IntParam::new("Steps", 3, IntRange::Linear { min: 0, max: 7 })
+                    .with_smoother(SmoothingStyle::Linear(5.0)),
                 bypass: BoolParam::new("Bypass", false).make_bypass(),
                 mode: EnumParam::new("Mode", Mode::Warm),
             }),
@@ -138,14 +139,20 @@ impl Plugin for GuardPlugin {
         _: &mut AuxiliaryBuffers,
         _: &mut impl ProcessContext<Self>,
     ) -> ProcessStatus {
-        let gain = self.params.linear.smoothed.next();
         let rev = self.params.reversed.value();
-        let skew = self.params.skewed.smoothed.next();
         let sym = self.params.symmetrical.value();
-        let scale = (gain + rev * 0.001 + skew * 1e-6 + sym * 0.01).clamp(-2.0, 2.0);
+        let finite_guard = (rev * 0.0) + (sym * 0.0);
         for mut frame in buffer.iter_samples() {
-            for sample in frame.iter_mut() {
-                *sample *= scale;
+            let lin = self.params.linear.smoothed.next();
+            let step = self.params.steps.smoothed.next() as f32;
+            let skew = self.params.skewed.smoothed.next();
+            let check = finite_guard + (skew * 0.0);
+            let mut channels = frame.iter_mut();
+            if let Some(left) = channels.next() {
+                *left = *left * lin + check;
+            }
+            if let Some(right) = channels.next() {
+                *right = *right * step + check;
             }
         }
         ProcessStatus::Normal
@@ -1038,5 +1045,148 @@ fn param_setter_rejects_nonfinite_plain_values_preserving_prior_value() {
             "{label}: finite update {updated} normalized mismatch"
         );
         setter.end_set_parameter(&param);
+    }
+}
+
+#[test]
+fn saturated_modulation_does_not_restart_unchanged_smoothing_target_at_48khz_5ms() {
+    const SAMPLES_5MS: usize = 240;
+
+    let find_ids = |inst: &RawClapInstance| {
+        let params = inst.param_ids();
+        let lin_id = params
+            .iter()
+            .find(|(n, _)| n == "Linear")
+            .expect("Linear")
+            .1;
+        let steps_id = params.iter().find(|(n, _)| n == "Steps").expect("Steps").1;
+        (lin_id, steps_id)
+    };
+
+    // 1) Unmodulated Float reaches exact 1.0 at sample 240 (48 kHz / 5 ms).
+    {
+        let mut inst = RawClapInstance::create();
+        let (lin_id, _) = find_ids(&inst);
+        inst.activate_and_start(SAMPLES_5MS as u32);
+        let mut in_l = [1.0_f32; SAMPLES_5MS];
+        let mut in_r = [1.0_f32; SAMPLES_5MS];
+        let mut out_l = [0.0_f32; SAMPLES_5MS];
+        let mut out_r = [0.0_f32; SAMPLES_5MS];
+        let events = vec![param_value_ev(0, lin_id, 1.0)];
+        inst.process_block(&mut in_l, &mut in_r, &mut out_l, &mut out_r, &events);
+        assert!(out_l[SAMPLES_5MS - 2] < 1.0);
+        assert_eq!(out_l[SAMPLES_5MS - 1], 1.0);
+    }
+
+    // 2a) Saturated Float with one base update mid-ramp reaches exact 1.0 at sample 240
+    //     and persists base 0.875 after MOD 0 and fresh state.load.
+    {
+        let mut inst = RawClapInstance::create();
+        let (lin_id, _) = find_ids(&inst);
+        inst.activate_and_start(SAMPLES_5MS as u32);
+        let mut in_l = [1.0_f32; SAMPLES_5MS];
+        let mut in_r = [1.0_f32; SAMPLES_5MS];
+        let mut out_l = [0.0_f32; SAMPLES_5MS];
+        let mut out_r = [0.0_f32; SAMPLES_5MS];
+        let events = vec![
+            param_value_ev(0, lin_id, 0.75),
+            param_mod_ev(0, lin_id, 0.5),
+            param_value_ev(120, lin_id, 0.875),
+        ];
+        inst.process_block(&mut in_l, &mut in_r, &mut out_l, &mut out_r, &events);
+        assert!(out_l[SAMPLES_5MS - 2] < 1.0);
+        assert_eq!(out_l[SAMPLES_5MS - 1], 1.0);
+
+        // Clear modulation and verify persisted 0.875 both live and across fresh state.load.
+        let clear = vec![param_mod_ev(0, lin_id, 0.0)];
+        inst.process_block(&mut in_l, &mut in_r, &mut out_l, &mut out_r, &clear);
+        assert!((inst.get_value(lin_id) - 0.875).abs() < 1e-6);
+        assert_eq!(out_l[SAMPLES_5MS - 1], 0.875);
+
+        let saved = inst.save_state();
+        let fresh = RawClapInstance::create();
+        assert!(fresh.load_state(&saved));
+        assert!((fresh.get_value(lin_id) - 0.875).abs() < 1e-6);
+    }
+
+    // 2b) Saturated Float with repeated base updates mid-ramp + post-convergence reaches exact 1.0
+    //     at sample 240 and persists base 0.875 after MOD 0 and fresh state.load.
+    {
+        let mut inst = RawClapInstance::create();
+        let (lin_id, _) = find_ids(&inst);
+        inst.activate_and_start(SAMPLES_5MS as u32);
+        let mut in_l = [1.0_f32; SAMPLES_5MS];
+        let mut in_r = [1.0_f32; SAMPLES_5MS];
+        let mut out_l = [0.0_f32; SAMPLES_5MS];
+        let mut out_r = [0.0_f32; SAMPLES_5MS];
+        let events = vec![
+            param_value_ev(0, lin_id, 0.75),
+            param_mod_ev(0, lin_id, 0.5),
+            param_value_ev(40, lin_id, 0.80),
+            param_value_ev(80, lin_id, 0.85),
+            param_value_ev(120, lin_id, 0.90),
+            param_value_ev(160, lin_id, 0.82),
+            param_value_ev(200, lin_id, 0.875),
+        ];
+        inst.process_block(&mut in_l, &mut in_r, &mut out_l, &mut out_r, &events);
+        assert!(out_l[SAMPLES_5MS - 2] < 1.0);
+        assert_eq!(out_l[SAMPLES_5MS - 1], 1.0);
+
+        // Post-convergence base updates while saturated must keep output pinned at exact 1.0.
+        let post_updates = vec![
+            param_value_ev(0, lin_id, 0.92),
+            param_value_ev(60, lin_id, 0.875),
+        ];
+        inst.process_block(&mut in_l, &mut in_r, &mut out_l, &mut out_r, &post_updates);
+        assert!(out_l.iter().all(|&s| s == 1.0));
+
+        let clear = vec![param_mod_ev(0, lin_id, 0.0)];
+        inst.process_block(&mut in_l, &mut in_r, &mut out_l, &mut out_r, &clear);
+        assert!((inst.get_value(lin_id) - 0.875).abs() < 1e-6);
+        assert_eq!(out_l[SAMPLES_5MS - 1], 0.875);
+
+        let saved = inst.save_state();
+        let fresh = RawClapInstance::create();
+        assert!(fresh.load_state(&saved));
+        assert!((fresh.get_value(lin_id) - 0.875).abs() < 1e-6);
+    }
+
+    // 3) Saturated Int (0..=7, default 3) with repeated base updates reaches exact 7 at sample 240
+    //    and persists base 6 after MOD 0 and fresh state.load.
+    {
+        let mut inst = RawClapInstance::create();
+        let (_, steps_id) = find_ids(&inst);
+        inst.activate_and_start(SAMPLES_5MS as u32);
+        let mut in_l = [1.0_f32; SAMPLES_5MS];
+        let mut in_r = [1.0_f32; SAMPLES_5MS];
+        let mut out_l = [0.0_f32; SAMPLES_5MS];
+        let mut out_r = [0.0_f32; SAMPLES_5MS];
+        let events = vec![
+            param_value_ev(0, steps_id, 5.0),
+            param_mod_ev(0, steps_id, 5.0),
+            param_value_ev(40, steps_id, 6.0),
+            param_value_ev(80, steps_id, 5.0),
+            param_value_ev(120, steps_id, 7.0),
+            param_value_ev(160, steps_id, 6.0),
+        ];
+        inst.process_block(&mut in_l, &mut in_r, &mut out_l, &mut out_r, &events);
+        assert_eq!(out_r[SAMPLES_5MS - 1], 7.0);
+
+        let post_updates = vec![
+            param_value_ev(0, steps_id, 5.0),
+            param_value_ev(60, steps_id, 6.0),
+        ];
+        inst.process_block(&mut in_l, &mut in_r, &mut out_l, &mut out_r, &post_updates);
+        assert!(out_r.iter().all(|&s| s == 7.0));
+
+        let clear = vec![param_mod_ev(0, steps_id, 0.0)];
+        inst.process_block(&mut in_l, &mut in_r, &mut out_l, &mut out_r, &clear);
+        assert!((inst.get_value(steps_id) - 6.0).abs() < 1e-6);
+        assert_eq!(out_r[SAMPLES_5MS - 1], 6.0);
+
+        let saved = inst.save_state();
+        let fresh = RawClapInstance::create();
+        assert!(fresh.load_state(&saved));
+        assert!((fresh.get_value(steps_id) - 6.0).abs() < 1e-6);
     }
 }

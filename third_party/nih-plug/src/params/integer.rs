@@ -198,28 +198,38 @@ impl ParamMut for IntParam {
             (self.preview_plain(normalized_value), normalized_value)
         };
 
+        let old_unmodulated_value = self
+            .unmodulated_value
+            .swap(unmodulated_value, Ordering::Relaxed);
+        let unmodulated_changed = unmodulated_value != old_unmodulated_value;
+        if unmodulated_changed {
+            self.unmodulated_normalized_value
+                .store(unmodulated_normalized_value, Ordering::Relaxed);
+        }
+
         // REAPER spams automation events with the same value. This prevents callbacks from firing
         // multiple times. This can be problematic when they're used to trigger expensive
         // computations when a parameter changes.
         let old_value = self.value.swap(value, Ordering::Relaxed);
+        let old_normalized_value = self
+            .normalized_value
+            .swap(normalized_value, Ordering::Relaxed);
         if value != old_value {
-            self.normalized_value
-                .store(normalized_value, Ordering::Relaxed);
-            self.unmodulated_value
-                .store(unmodulated_value, Ordering::Relaxed);
-            self.unmodulated_normalized_value
-                .store(unmodulated_normalized_value, Ordering::Relaxed);
             if let Some(f) = &self.value_changed {
                 f(value);
             }
 
             true
         } else {
-            false
+            unmodulated_changed || normalized_value != old_normalized_value
         }
     }
 
     fn set_normalized_value(&self, normalized: f32) -> bool {
+        if !normalized.is_finite() {
+            return false;
+        }
+
         // NOTE: The double conversion here is to make sure the state is reproducible. State is
         //       saved and restored using plain values, and the new normalized value will be
         //       different from `normalized`. This is not necessary for the modulation as these
@@ -228,6 +238,10 @@ impl ParamMut for IntParam {
     }
 
     fn modulate_value(&self, modulation_offset: f32) -> bool {
+        if !modulation_offset.is_finite() {
+            return false;
+        }
+
         self.modulation_offset
             .store(modulation_offset, Ordering::Relaxed);
 
@@ -236,11 +250,11 @@ impl ParamMut for IntParam {
     }
 
     fn update_smoother(&self, sample_rate: f32, reset: bool) {
+        let target = self.modulated_plain_value();
         if reset {
-            self.smoothed.reset(self.modulated_plain_value());
-        } else {
-            self.smoothed
-                .set_target(sample_rate, self.modulated_plain_value());
+            self.smoothed.reset(target);
+        } else if self.smoothed.target() != target {
+            self.smoothed.set_target(sample_rate, target);
         }
     }
 }
@@ -386,5 +400,64 @@ impl IntParam {
     pub fn hide_in_generic_ui(mut self) -> Self {
         self.flags.insert(ParamFlags::HIDE_IN_GENERIC_UI);
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::params::smoothing::SmoothingStyle;
+
+    #[test]
+    fn saturated_modulation_does_not_restart_unchanged_int_smoother_target() {
+        const SR: f32 = 48_000.0;
+        const SAMPLES_5MS: usize = 240;
+
+        let param = IntParam::new("Steps", 3, IntRange::Linear { min: 0, max: 7 })
+            .with_smoother(SmoothingStyle::Linear(5.0));
+        param.update_smoother(SR, true);
+
+        // Ramp 3 -> 7 via VALUE 5 + MOD +5 (normalized +5/7).
+        assert!(param.set_normalized_value(5.0 / 7.0));
+        param.update_smoother(SR, false);
+        assert!(param.modulate_value(5.0 / 7.0));
+        param.update_smoother(SR, false);
+        assert_eq!(param.modulated_plain_value(), 7);
+
+        let updates = [
+            (40usize, 6.0 / 7.0),
+            (80, 5.0 / 7.0),
+            (120, 7.0 / 7.0),
+            (160, 6.0 / 7.0),
+        ];
+        let mut last = 0;
+        for sample in 0..SAMPLES_5MS {
+            if let Some(&(_, norm)) = updates.iter().find(|&&(t, _)| t == sample) {
+                assert!(param.set_normalized_value(norm));
+                param.update_smoother(SR, false);
+            }
+            last = param.smoothed.next();
+        }
+        assert_eq!(last, 7);
+        assert!(!param.smoothed.is_smoothing());
+
+        // Post-convergence base update while still saturated must NOT restart smoothing.
+        assert!(param.set_normalized_value(5.0 / 7.0));
+        param.update_smoother(SR, false);
+        assert!(!param.smoothed.is_smoothing());
+        assert_eq!(param.smoothed.next(), 7);
+        assert!(param.set_normalized_value(6.0 / 7.0));
+        param.update_smoother(SR, false);
+        assert!(!param.smoothed.is_smoothing());
+
+        // Clearing modulation reveals persisted base value 6 and retargets smoother to 6.
+        assert!(param.modulate_value(0.0));
+        param.update_smoother(SR, false);
+        assert_eq!(param.modulated_plain_value(), 6);
+        assert_eq!(param.unmodulated_plain_value(), 6);
+        for _ in 0..(SAMPLES_5MS - 1) {
+            param.smoothed.next();
+        }
+        assert_eq!(param.smoothed.next(), 6);
     }
 }

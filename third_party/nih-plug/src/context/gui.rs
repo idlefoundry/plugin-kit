@@ -165,8 +165,10 @@ impl<'a> ParamSetter<'a> {
     /// This function assumes you're already calling this from a GUI thread. Calling any of these
     /// functions from any other thread may result in unexpected behavior.
     pub fn set_parameter<P: Param>(&self, param: &P, value: P::Plain) {
+        let Some(normalized) = param.preview_normalized_checked(value) else {
+            return;
+        };
         let ptr = param.as_ptr();
-        let normalized = param.preview_normalized(value);
         unsafe {
             self.raw_context
                 .raw_set_parameter_normalized(ptr, normalized)
@@ -181,6 +183,9 @@ impl<'a> ParamSetter<'a> {
     /// value and setting that with [`set_parameter()`][Self::set_parameter()] instead so the
     /// normalized value known to the host matches `param.normalized_value()`.
     pub fn set_parameter_normalized<P: Param>(&self, param: &P, normalized: f32) {
+        if !normalized.is_finite() {
+            return;
+        }
         let ptr = param.as_ptr();
         unsafe {
             self.raw_context
@@ -193,5 +198,139 @@ impl<'a> ParamSetter<'a> {
     /// the automation gesture has finished.
     pub fn end_set_parameter<P: Param>(&self, param: &P) {
         unsafe { self.raw_context.raw_end_set_parameter(param.as_ptr()) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::params::ParamMut;
+    use crate::prelude::{FloatParam, FloatRange};
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct MockGuiContext {
+        set_calls: AtomicUsize,
+    }
+
+    impl GuiContext for MockGuiContext {
+        fn plugin_api(&self) -> PluginApi {
+            PluginApi::Clap
+        }
+
+        fn request_resize(&self) -> bool {
+            false
+        }
+
+        unsafe fn raw_begin_set_parameter(&self, _param: ParamPtr) {}
+
+        unsafe fn raw_set_parameter_normalized(&self, param: ParamPtr, normalized: f32) {
+            self.set_calls.fetch_add(1, Ordering::Relaxed);
+            param.set_normalized_value(normalized);
+        }
+
+        unsafe fn raw_end_set_parameter(&self, _param: ParamPtr) {}
+
+        fn get_state(&self) -> PluginState {
+            PluginState {
+                version: String::new(),
+                params: BTreeMap::new(),
+                fields: BTreeMap::new(),
+            }
+        }
+
+        fn set_state(&self, _state: PluginState) {}
+    }
+
+    #[test]
+    fn param_setter_rejects_non_finite_plain_and_normalized_values() {
+        const REVERSED_INNER: FloatRange = FloatRange::Linear {
+            min: 0.0,
+            max: 100.0,
+        };
+        let cases: [(&str, FloatParam, f32, f32); 4] = [
+            (
+                "linear",
+                FloatParam::new("Gain", 0.5, FloatRange::Linear { min: 0.0, max: 1.0 }),
+                0.375,
+                0.625,
+            ),
+            (
+                "skewed",
+                FloatParam::new(
+                    "Freq",
+                    1000.0,
+                    FloatRange::Skewed {
+                        min: 20.0,
+                        max: 20_000.0,
+                        factor: FloatRange::skew_factor(-2.0),
+                    },
+                ),
+                440.0,
+                2_500.0,
+            ),
+            (
+                "symmetrical",
+                FloatParam::new(
+                    "Tilt",
+                    0.0,
+                    FloatRange::SymmetricalSkewed {
+                        min: -12.0,
+                        max: 12.0,
+                        factor: FloatRange::skew_factor(-1.0),
+                        center: 0.0,
+                    },
+                ),
+                -3.5,
+                6.25,
+            ),
+            (
+                "reversed",
+                FloatParam::new("Rev", 25.0, FloatRange::Reversed(&REVERSED_INNER)),
+                37.5,
+                62.5,
+            ),
+        ];
+
+        for (label, param, initial, updated) in cases {
+            let ctx = MockGuiContext {
+                set_calls: AtomicUsize::new(0),
+            };
+            let setter = ParamSetter::new(&ctx);
+            let initial_tol = initial.abs().max(1.0) * 1e-4;
+            let updated_tol = updated.abs().max(1.0) * 1e-4;
+
+            setter.begin_set_parameter(&param);
+            setter.set_parameter(&param, initial);
+            assert!(
+                (param.unmodulated_plain_value() - initial).abs() <= initial_tol,
+                "{label}: expected {initial}, got {}",
+                param.unmodulated_plain_value()
+            );
+            assert_eq!(ctx.set_calls.load(Ordering::Relaxed), 1);
+
+            for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                setter.set_parameter(&param, bad);
+                setter.set_parameter_normalized(&param, bad);
+                assert!(
+                    (param.unmodulated_plain_value() - initial).abs() <= initial_tol,
+                    "{label}: {bad} mutated plain value"
+                );
+                assert!(
+                    (param.modulated_plain_value() - initial).abs() <= initial_tol,
+                    "{label}: {bad} mutated modulated value"
+                );
+            }
+            assert_eq!(ctx.set_calls.load(Ordering::Relaxed), 1);
+
+            setter.set_parameter(&param, updated);
+            assert!(
+                (param.unmodulated_plain_value() - updated).abs() <= updated_tol,
+                "{label}: finite update failed (expected {updated}, got {})",
+                param.unmodulated_plain_value()
+            );
+            assert_eq!(ctx.set_calls.load(Ordering::Relaxed), 2);
+            setter.end_set_parameter(&param);
+        }
     }
 }

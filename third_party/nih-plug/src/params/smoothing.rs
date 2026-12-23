@@ -249,6 +249,12 @@ impl<T: Smoothable> Smoother<T> {
         SmootherIter { smoother: self }
     }
 
+    /// The target value the smoother is currently converging toward (or already at).
+    #[inline]
+    pub(crate) fn target(&self) -> T {
+        T::atomic_load(&self.target)
+    }
+
     /// Reset the smoother the specified value.
     pub fn reset(&self, value: T) {
         T::atomic_store(&self.target, value);

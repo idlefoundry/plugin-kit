@@ -92,10 +92,17 @@ pub(crate) unsafe fn serialize_object<'a, P: Plugin>(
     let params: BTreeMap<_, _> = params_iter
         .into_iter()
         .map(|(param_id_str, param_ptr)| match param_ptr {
-            ParamPtr::FloatParam(p) => (
-                param_id_str.clone(),
-                ParamValue::F32((*p).unmodulated_plain_value()),
-            ),
+            ParamPtr::FloatParam(p) => {
+                let plain = (*p).unmodulated_plain_value();
+                (
+                    param_id_str.clone(),
+                    ParamValue::F32(if plain.is_finite() {
+                        plain
+                    } else {
+                        (*p).default_plain_value()
+                    }),
+                )
+            }
             ParamPtr::IntParam(p) => (
                 param_id_str.clone(),
                 ParamValue::I32((*p).unmodulated_plain_value()),

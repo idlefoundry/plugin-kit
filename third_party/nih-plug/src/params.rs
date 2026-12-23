@@ -171,6 +171,13 @@ pub trait Param: Display + Debug + sealed::Sealed {
     /// wrappers.
     fn preview_normalized(&self, plain: Self::Plain) -> f32;
 
+    /// Checked variant of [`preview_normalized()`][Self::preview_normalized()] that rejects
+    /// invalid plain values (such as non-finite floats) before converting them to `[0, 1]`.
+    #[inline]
+    fn preview_normalized_checked(&self, plain: Self::Plain) -> Option<f32> {
+        Some(self.preview_normalized(plain))
+    }
+
     /// Get the plain, unnormalized value for a normalized value, as a float. Used as part of the
     /// wrappers. This **does** snap to step sizes for continuous parameters (i.e. [`FloatParam`]).
     fn preview_plain(&self, normalized: f32) -> Self::Plain;

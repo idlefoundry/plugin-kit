@@ -794,6 +794,9 @@ impl<P: ClapPlugin> Wrapper<P> {
         normalized: f32,
         timing: u32,
     ) -> bool {
+        if !normalized.is_finite() {
+            return false;
+        }
         let Some(&hash) = self.param_ptr_to_hash.get(&param) else {
             nih_debug_assert_failure!("Unknown parameter: {:?}", param);
             return false;
@@ -895,8 +898,14 @@ impl<P: ClapPlugin> Wrapper<P> {
             Some(param_ptr) => {
                 match update_type {
                     ClapParamUpdate::PlainValueSet(clap_plain_value) => {
+                        if !clap_plain_value.is_finite() {
+                            return false;
+                        }
                         let normalized_value = clap_plain_value as f32
                             / unsafe { param_ptr.step_count() }.unwrap_or(1) as f32;
+                        if !normalized_value.is_finite() {
+                            return false;
+                        }
 
                         if unsafe { param_ptr.set_normalized_value(normalized_value) } {
                             if let Some(sample_rate) = sample_rate {
@@ -916,8 +925,14 @@ impl<P: ClapPlugin> Wrapper<P> {
                         true
                     }
                     ClapParamUpdate::PlainValueMod(clap_plain_delta) => {
+                        if !clap_plain_delta.is_finite() {
+                            return false;
+                        }
                         let normalized_delta = clap_plain_delta as f32
                             / unsafe { param_ptr.step_count() }.unwrap_or(1) as f32;
+                        if !normalized_delta.is_finite() {
+                            return false;
+                        }
 
                         if unsafe { param_ptr.modulate_value(normalized_delta) } {
                             if let Some(sample_rate) = sample_rate {
@@ -1011,12 +1026,18 @@ impl<P: ClapPlugin> Wrapper<P> {
         let split_before = |idx: u32, event: *const clap_event_header| -> bool {
             // SAFETY: the host's events, valid for this call (as everywhere here).
             unsafe {
+                if event.is_null() {
+                    return false;
+                }
                 let time = (*event).time;
                 if time <= current_sample_idx as u32 || stop_predicate(event) {
                     return false;
                 }
                 for later_idx in (idx + 1)..num_events {
                     let later: *const clap_event_header = clap_call! { in_=>get(in_, later_idx) };
+                    if later.is_null() {
+                        continue;
+                    }
                     if (*later).time != time {
                         break;
                     }
@@ -1045,7 +1066,10 @@ impl<P: ClapPlugin> Wrapper<P> {
             // Stop just before the next parameter change or transport information event at a sample
             // after the current sample
             let next_event: *const clap_event_header = clap_call! { in_=>get(in_, next_event_idx) };
-            if (*next_event).time > current_sample_idx as u32 && stop_predicate(next_event) {
+            if !next_event.is_null()
+                && (*next_event).time > current_sample_idx as u32
+                && stop_predicate(next_event)
+            {
                 return Some(((*next_event).time as usize, next_event_idx as usize));
             }
 
@@ -1511,6 +1535,35 @@ impl<P: ClapPlugin> Wrapper<P> {
         }
     }
 
+    #[inline]
+    unsafe fn is_finite_param_value_event(event: *const clap_event_header) -> bool {
+        if event.is_null() || ((*event).size as usize) < mem::size_of::<clap_event_param_value>() {
+            return false;
+        }
+        let value = (*(event as *const clap_event_param_value)).value;
+        value.is_finite() && (value as f32).is_finite()
+    }
+
+    #[inline]
+    unsafe fn is_finite_param_mod_event(event: *const clap_event_header) -> bool {
+        if event.is_null() || ((*event).size as usize) < mem::size_of::<clap_event_param_mod>() {
+            return false;
+        }
+        let amount = (*(event as *const clap_event_param_mod)).amount;
+        amount.is_finite() && (amount as f32).is_finite()
+    }
+
+    #[inline]
+    unsafe fn is_finite_note_expression_event(event: *const clap_event_header) -> bool {
+        if event.is_null()
+            || ((*event).size as usize) < mem::size_of::<clap_event_note_expression>()
+        {
+            return false;
+        }
+        let value = (*(event as *const clap_event_note_expression)).value;
+        value.is_finite() && (value as f32).is_finite()
+    }
+
     /// Handle an incoming CLAP event. The sample index is provided to support block splitting for
     /// sample accurate automation. [`input_events`][Self::input_events] must be cleared at the
     /// start of each process block.
@@ -1533,16 +1586,22 @@ impl<P: ClapPlugin> Wrapper<P> {
         current_sample_idx: usize,
         total_buffer_len: usize,
     ) {
+        if event.is_null() {
+            return;
+        }
         let raw_event = &*event;
 
         // Out of bounds events are clamped to the buffer's size
         let timing = clamp_input_event_timing(
-            raw_event.time - current_sample_idx as u32,
+            raw_event.time.saturating_sub(current_sample_idx as u32),
             total_buffer_len as u32,
         );
 
         match (raw_event.space_id, raw_event.type_) {
             (CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_PARAM_VALUE) => {
+                if !Self::is_finite_param_value_event(event) {
+                    return;
+                }
                 let event = &*(event as *const clap_event_param_value);
                 self.update_plain_value_by_hash(
                     event.param_id,
@@ -1560,6 +1619,9 @@ impl<P: ClapPlugin> Wrapper<P> {
                     let param_ptr = self.param_by_hash[&event.param_id];
                     let normalized_value =
                         event.value as f32 / param_ptr.step_count().unwrap_or(1) as f32;
+                    if !normalized_value.is_finite() {
+                        return;
+                    }
 
                     input_events.push_back(NoteEvent::MonoAutomation {
                         timing,
@@ -1569,6 +1631,9 @@ impl<P: ClapPlugin> Wrapper<P> {
                 }
             }
             (CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_PARAM_MOD) => {
+                if !Self::is_finite_param_mod_event(event) {
+                    return;
+                }
                 let event = &*(event as *const clap_event_param_mod);
 
                 if event.note_id != -1 && P::MIDI_INPUT >= MidiConfig::Basic {
@@ -1579,6 +1644,9 @@ impl<P: ClapPlugin> Wrapper<P> {
                             let param_ptr = self.param_by_hash[&event.param_id];
                             let normalized_offset =
                                 event.amount as f32 / param_ptr.step_count().unwrap_or(1) as f32;
+                            if !normalized_offset.is_finite() {
+                                return;
+                            }
 
                             // The host may also add key and channel information here, but it may
                             // also pass -1. So not having that information here at all seems like
@@ -1663,6 +1731,9 @@ impl<P: ClapPlugin> Wrapper<P> {
             }
             (CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_NOTE_EXPRESSION) => {
                 if P::MIDI_INPUT >= MidiConfig::Basic {
+                    if !Self::is_finite_note_expression_event(event) {
+                        return;
+                    }
                     // TODO: Add support for the other expression types
                     let event = &*(event as *const clap_event_note_expression);
                     match event.expression_id {
@@ -2137,15 +2208,23 @@ impl<P: ClapPlugin> Wrapper<P> {
                         total_buffer_len,
                         event_start_idx,
                         |next_event| {
+                            if next_event.is_null() {
+                                return false;
+                            }
                             // Always split the buffer on transport information changes (tempo, time
-                            // signature, or position changes), and also split on parameter value
-                            // changes after the current sample if sample accurate automation is
-                            // enabled
+                            // signature, or position changes), and also split on finite parameter
+                            // value changes after the current sample if sample accurate automation
+                            // is enabled
                             if P::SAMPLE_ACCURATE_AUTOMATION {
                                 match ((*next_event).space_id, (*next_event).type_) {
-                                    (CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_PARAM_VALUE)
-                                    | (CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_TRANSPORT) => true,
+                                    (CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_TRANSPORT) => true,
+                                    (CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_PARAM_VALUE) => {
+                                        Self::is_finite_param_value_event(next_event)
+                                    }
                                     (CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_PARAM_MOD) => {
+                                        if !Self::is_finite_param_mod_event(next_event) {
+                                            return false;
+                                        }
                                         let next_event =
                                             &*(next_event as *const clap_event_param_mod);
 
@@ -3129,6 +3208,9 @@ impl<P: ClapPlugin> Wrapper<P> {
         size: u32,
     ) -> bool {
         check_null_ptr!(false, plugin, (*plugin).plugin_data, display);
+        if !value.is_finite() || !(value as f32).is_finite() {
+            return false;
+        }
         let wrapper = &*((*plugin).plugin_data as *const Self);
 
         let dest = std::slice::from_raw_parts_mut(display, size as usize);

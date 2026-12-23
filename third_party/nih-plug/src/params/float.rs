@@ -176,6 +176,9 @@ impl Param for FloatParam {
             // In the CLAP wrapper the unit will be included, so make sure to handle that
             None => string.trim().trim_end_matches(self.unit).parse().ok(),
         }?;
+        if !value.is_finite() {
+            return None;
+        }
 
         Some(self.preview_normalized(value))
     }
@@ -205,6 +208,10 @@ impl Param for FloatParam {
 
 impl ParamMut for FloatParam {
     fn set_plain_value(&self, plain: Self::Plain) -> bool {
+        if !plain.is_finite() {
+            return false;
+        }
+
         let unmodulated_value = plain;
         let unmodulated_normalized_value = self.preview_normalized(plain);
 
@@ -240,6 +247,10 @@ impl ParamMut for FloatParam {
     }
 
     fn set_normalized_value(&self, normalized: f32) -> bool {
+        if !normalized.is_finite() {
+            return false;
+        }
+
         // NOTE: The double conversion here is to make sure the state is reproducible. State is
         //       saved and restored using plain values, and the new normalized value will be
         //       different from `normalized`. This is not necessary for the modulation as these
@@ -248,6 +259,10 @@ impl ParamMut for FloatParam {
     }
 
     fn modulate_value(&self, modulation_offset: f32) -> bool {
+        if !modulation_offset.is_finite() {
+            return false;
+        }
+
         self.modulation_offset
             .store(modulation_offset, Ordering::Relaxed);
 
@@ -436,4 +451,51 @@ fn decimals_from_step_size(step_size: f32) -> usize {
     }
 
     num_digits as usize
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+    #[test]
+    fn non_finite_updates_are_rejected_and_preserve_last_valid_value() {
+        let callback_calls = Arc::new(AtomicUsize::new(0));
+        let callback_calls_clone = callback_calls.clone();
+        let param = FloatParam::new(
+            "Level",
+            12.5,
+            FloatRange::Linear {
+                min: 10.0,
+                max: 20.0,
+            },
+        )
+        .with_callback(Arc::new(move |value| {
+            assert!(value.is_finite());
+            callback_calls_clone.fetch_add(1, AtomicOrdering::Relaxed);
+        }));
+
+        assert!(param.set_normalized_value(0.75));
+        assert_eq!(param.unmodulated_plain_value(), 17.5);
+        assert_eq!(param.modulated_plain_value(), 17.5);
+        assert_eq!(param.unmodulated_normalized_value(), 0.75);
+        assert_eq!(param.modulated_normalized_value(), 0.75);
+        assert_eq!(callback_calls.load(AtomicOrdering::Relaxed), 1);
+
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(!param.set_plain_value(bad));
+            assert!(!param.set_normalized_value(bad));
+            assert!(!param.modulate_value(bad));
+            assert_eq!(param.unmodulated_plain_value(), 17.5);
+            assert_eq!(param.modulated_plain_value(), 17.5);
+            assert_eq!(param.unmodulated_normalized_value(), 0.75);
+            assert_eq!(param.modulated_normalized_value(), 0.75);
+        }
+
+        assert_eq!(callback_calls.load(AtomicOrdering::Relaxed), 1);
+
+        for bad_text in ["NaN", "nan", "inf", "-inf", "Infinity", "-Infinity"] {
+            assert_eq!(param.string_to_normalized_value(bad_text), None);
+        }
+    }
 }

@@ -63,6 +63,9 @@ impl FloatRange {
     /// Normalize a plain, unnormalized value. Will be clamped to the bounds of the range if the
     /// normalized value exceeds `[0, 1]`.
     pub fn normalize(&self, plain: f32) -> f32 {
+        if plain.is_nan() {
+            return 0.0;
+        }
         match self {
             FloatRange::Linear { min, max } => (plain.clamp(*min, *max) - min) / (max - min),
             FloatRange::Skewed { min, max, factor } => {
@@ -101,7 +104,11 @@ impl FloatRange {
     /// Unnormalize a normalized value. Will be clamped to `[0, 1]` if the plain, unnormalized value
     /// would exceed that range.
     pub fn unnormalize(&self, normalized: f32) -> f32 {
-        let normalized = normalized.clamp(0.0, 1.0);
+        let normalized = if normalized.is_nan() {
+            0.0
+        } else {
+            normalized.clamp(0.0, 1.0)
+        };
         match self {
             FloatRange::Linear { min, max } => (normalized * (max - min)) + min,
             FloatRange::Skewed { min, max, factor } => {
@@ -190,7 +197,11 @@ impl FloatRange {
             FloatRange::Linear { min, max }
             | FloatRange::Skewed { min, max, .. }
             | FloatRange::SymmetricalSkewed { min, max, .. } => {
-                ((value / step_size).round() * step_size).clamp(*min, *max)
+                if value.is_nan() {
+                    *min
+                } else {
+                    ((value / step_size).round() * step_size).clamp(*min, *max)
+                }
             }
             FloatRange::Reversed(range) => range.snap_to_step(value, step_size),
         }
@@ -230,7 +241,11 @@ impl IntRange {
     /// Unnormalize a normalized value. Will be clamped to `[0, 1]` if the plain, unnormalized value
     /// would exceed that range.
     pub fn unnormalize(&self, normalized: f32) -> i32 {
-        let normalized = normalized.clamp(0.0, 1.0);
+        let normalized = if normalized.is_nan() {
+            0.0
+        } else {
+            normalized.clamp(0.0, 1.0)
+        };
         match self {
             IntRange::Linear { min, max } => (normalized * (max - min) as f32).round() as i32 + min,
             IntRange::Reversed(range) => range.unnormalize(1.0 - normalized),
@@ -478,6 +493,67 @@ mod tests {
                 linear_range.unnormalize(0.25),
                 skewed_range.unnormalize(0.25)
             );
+        }
+    }
+
+    mod non_finite {
+        use super::*;
+
+        #[test]
+        fn float_range_variants_never_produce_non_finite() {
+            const WRAPPED_LINEAR: FloatRange = make_linear_float_range();
+            const WRAPPED_SKEWED: FloatRange = FloatRange::Skewed {
+                min: 10.0,
+                max: 20.0,
+                factor: 0.25,
+            };
+            const WRAPPED_SYM: FloatRange = FloatRange::SymmetricalSkewed {
+                min: 10.0,
+                max: 20.0,
+                factor: 0.25,
+                center: 12.5,
+            };
+
+            let ranges = [
+                make_linear_float_range(),
+                make_skewed_float_range(FloatRange::skew_factor(-2.0)),
+                make_symmetrical_skewed_float_range(FloatRange::skew_factor(-2.0)),
+                FloatRange::Reversed(&WRAPPED_LINEAR),
+                FloatRange::Reversed(&WRAPPED_SKEWED),
+                FloatRange::Reversed(&WRAPPED_SYM),
+            ];
+
+            for range in ranges {
+                for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                    let plain = range.unnormalize(bad);
+                    assert!(plain.is_finite(), "unnormalize({bad}) returned {plain}");
+                    assert!((10.0..=20.0).contains(&plain));
+
+                    let norm = range.normalize(bad);
+                    assert!(norm.is_finite(), "normalize({bad}) returned {norm}");
+                    assert!((0.0..=1.0).contains(&norm));
+
+                    let snapped = range.snap_to_step(bad, 0.5);
+                    assert!(
+                        snapped.is_finite(),
+                        "snap_to_step({bad}) returned {snapped}"
+                    );
+                    assert!((10.0..=20.0).contains(&snapped));
+                }
+            }
+        }
+
+        #[test]
+        fn int_range_variants_stay_in_bounds_on_non_finite() {
+            const WRAPPED_INT: IntRange = make_linear_int_range();
+            let ranges = [make_linear_int_range(), IntRange::Reversed(&WRAPPED_INT)];
+
+            for range in ranges {
+                for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                    let plain = range.unnormalize(bad);
+                    assert!((-10..=10).contains(&plain));
+                }
+            }
         }
     }
 }

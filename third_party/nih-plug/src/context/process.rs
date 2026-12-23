@@ -433,7 +433,7 @@ impl<P: Plugin> TestProcessContext<P> {
     /// a wrapper does at an automation point it has split the block at. Returns whether `param`
     /// is one of the plugin's.
     pub fn automate(&self, param: ParamPtr, normalized: f32) -> bool {
-        if !self.known.contains(&param) {
+        if !normalized.is_finite() || !self.known.contains(&param) {
             return false;
         }
         // SAFETY: `param` is one of `_params`' own, which this context keeps alive.

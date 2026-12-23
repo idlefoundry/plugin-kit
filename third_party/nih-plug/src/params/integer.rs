@@ -220,6 +220,10 @@ impl ParamMut for IntParam {
     }
 
     fn set_normalized_value(&self, normalized: f32) -> bool {
+        if !normalized.is_finite() {
+            return false;
+        }
+
         // NOTE: The double conversion here is to make sure the state is reproducible. State is
         //       saved and restored using plain values, and the new normalized value will be
         //       different from `normalized`. This is not necessary for the modulation as these
@@ -228,6 +232,10 @@ impl ParamMut for IntParam {
     }
 
     fn modulate_value(&self, modulation_offset: f32) -> bool {
+        if !modulation_offset.is_finite() {
+            return false;
+        }
+
         self.modulation_offset
             .store(modulation_offset, Ordering::Relaxed);
 

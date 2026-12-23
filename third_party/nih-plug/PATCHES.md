@@ -333,3 +333,29 @@ Then update the commit above, and `nih_plug_xtask`'s `rev` in each plug-in's wor
     (change 15), `Editor::resize_request()` and `resize_result()` and
     `GuiContext::resize_response_will_follow()`, which every remaining wrapper answers `false`
     (change 17), and `NoteEvent::subtract_timing`.
+
+26. **Non-finite parameter values and CLAP parameter events are rejected before mutating state.**
+    In Rust `f32::NAN.clamp(0.0, 1.0)` returns `NaN`, so `FloatRange::unnormalize`,
+    `FloatRange::normalize`, and `FloatRange::snap_to_step` propagated `NaN` into `FloatParam`
+    atomics, while `±Inf` clamped to endpoints instead of rejecting invalid automation, and
+    non-finite modulation offsets poisoned `modulation_offset` / `normalized_value` atomics.
+    Once a `FloatParam` stored a non-finite value, `serde_json` serialized it as `{"f32":null}`
+    during `clap_plugin_state::save`, causing subsequent `state.load` calls to fail.
+    - `FloatRange::unnormalize` / `normalize` / `snap_to_step` and `IntRange::unnormalize`
+      (`src/params/range.rs`) now always yield finite in-range values.
+    - `FloatParam`, `IntParam`, and `BoolParam` (`src/params/float.rs`, `integer.rs`,
+      `boolean.rs`) reject non-finite values and modulation offsets without mutating atomics or
+      firing callbacks, and `FloatParam::string_to_normalized_value` rejects non-finite parsed
+      floats.
+    - The CLAP wrapper (`src/wrapper/clap/wrapper.rs`, `context.rs`) rejects non-finite or
+      undersized `CLAP_EVENT_PARAM_VALUE`, `CLAP_EVENT_PARAM_MOD`, and
+      `CLAP_EVENT_NOTE_EXPRESSION` events (including `f64` values that overflow `f32` to `±Inf`)
+      with zero heap allocations across both audio `process()` (including block-splitting
+      lookahead) and stopped/inactive `clap_plugin_params::flush()`, as well as in
+      `update_plain_value_by_hash`, `set_own_parameter`, `raw_set_parameter_normalized`, and
+      `ext_params_value_to_text`.
+    - `state::serialize_object` (`src/wrapper/state.rs`) falls back to the finite default if a
+      float parameter were ever non-finite, ensuring `state.save` never emits `{"f32":null}`.
+    Covered by unit tests in `src/params/range.rs` and `src/params/float.rs`, and by the
+    in-process CLAP integration and zero-allocation regression tests in
+    `crates/plugin-kit-test/tests/clap_nonfinite.rs`.

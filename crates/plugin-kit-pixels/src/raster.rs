@@ -13,7 +13,8 @@ use crate::{
 // Two sides plus four quarter-circle conics, each split into up to 16
 // quadratics and one extra edge at a vertical extremum (70 in total).
 const MAX_STACK_EDGES: usize = 96;
-const TILE_W: usize = 512;
+const SMALL_TILE_W: usize = 512;
+const WIDE_TILE_W: usize = 4096;
 const AA_SHIFT: i32 = 2;
 /// Maximum coordinate magnitude safely representable in 24.6 fixed-point without overflow.
 const MAX_COORD: f32 = 2_000_000.0;
@@ -318,7 +319,7 @@ fn premul_swar(color: Color) -> ([u8; 4], u32, u32) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn fill_edges_tile(
+fn fill_edges_tile<const TILE_W: usize>(
     dst: &mut Pixmap,
     edges: &mut [StackEdge],
     x0: i32,
@@ -331,13 +332,31 @@ fn fill_edges_tile(
 ) {
     let span_w = (x1 - x0) as usize;
     let start_sy = y0 << AA_SHIFT;
+    let end_sy = y1 << AA_SHIFT;
     for e in edges.iter_mut() {
         e.advance_to(start_sy);
     }
+    // Keep `edges` in original creation order and index live edges via a stack order table
+    // sorted by entry scanline `first_y`. Breaking coincident-`x` ties by original edge index
+    // preserves exact clip-invariant scanline winding order.
+    let mut order = [0u8; MAX_STACK_EDGES];
+    let mut n_live = 0usize;
+    for (idx, e) in edges.iter().enumerate() {
+        if e.first_y < end_sy {
+            order[n_live] = idx as u8;
+            n_live += 1;
+        }
+    }
+    if n_live == 0 {
+        return;
+    }
+    order[..n_live].sort_unstable_by_key(|&idx| edges[usize::from(idx)].first_y);
 
     let stride = dst.width() as usize;
     let pixels = dst.data_mut().as_chunks_mut::<4>().0;
     let mut active = [0usize; MAX_STACK_EDGES];
+    let mut na = 0usize;
+    let mut next_edge = 0usize;
     let mut cov = [0u16; TILE_W];
     let clip_sl = i64::from(x0 << AA_SHIFT);
     let clip_sr = i64::from(x1 << AA_SHIFT);
@@ -347,19 +366,32 @@ fn fill_edges_tile(
         for sub in 0..4 {
             let sy = (py << AA_SHIFT) + sub;
             let max_val = if sub == 3 { 63u16 } else { 64 };
-            let mut na = 0usize;
-            for (idx, e) in edges.iter().enumerate() {
-                if e.first_y <= sy && sy <= e.last_y {
+            while next_edge < n_live {
+                let idx = usize::from(order[next_edge]);
+                if edges[idx].first_y > sy {
+                    break;
+                }
+                if edges[idx].last_y >= sy {
                     active[na] = idx;
                     na += 1;
                 }
+                next_edge += 1;
+            }
+            if na == 0 {
+                continue;
             }
             for i in 1..na {
                 let (key, mut j) = (active[i], i);
                 let kx = edges[key].x;
-                while j > 0 && edges[active[j - 1]].x > kx {
-                    active[j] = active[j - 1];
-                    j -= 1;
+                while j > 0 {
+                    let prev = active[j - 1];
+                    let px = edges[prev].x;
+                    if px > kx || (px == kx && prev > key) {
+                        active[j] = prev;
+                        j -= 1;
+                    } else {
+                        break;
+                    }
                 }
                 active[j] = key;
             }
@@ -398,17 +430,25 @@ fn fill_edges_tile(
                     }
                 }
             }
-            for &idx in &active[..na] {
+            let mut keep = 0usize;
+            for i in 0..na {
+                let idx = active[i];
                 let e = &mut edges[idx];
                 if sy >= e.last_y {
-                    if e.curve_count == 0 || !e.step_quad() {
+                    if e.curve_count > 0 && e.step_quad() {
+                        active[keep] = idx;
+                        keep += 1;
+                    } else {
                         e.first_y = i32::MAX;
                         e.last_y = i32::MIN;
                     }
                 } else {
                     e.x += e.dx;
+                    active[keep] = idx;
+                    keep += 1;
                 }
             }
+            na = keep;
         }
         if rx0 < rx1 {
             let base = py as usize * stride + x0 as usize + rx0;
@@ -445,22 +485,28 @@ fn fill_edges_aa(
         return;
     };
     let span_w = (r.right - r.left) as usize;
-    if span_w <= TILE_W {
-        fill_edges_tile(
+    if span_w <= SMALL_TILE_W {
+        fill_edges_tile::<SMALL_TILE_W>(
             dst, edges, r.left, r.right, r.top, r.bottom, pm, pm_rb, pm_ga,
         );
         return;
     }
-    // Wide shapes (> 512 px): tile horizontally using a stack snapshot of edges so even
-    // full-4K spans require zero heap allocations.
+    if span_w <= WIDE_TILE_W {
+        fill_edges_tile::<WIDE_TILE_W>(
+            dst, edges, r.left, r.right, r.top, r.bottom, pm, pm_rb, pm_ga,
+        );
+        return;
+    }
+    // Ultra-wide shapes (> 4096 px): tile horizontally using a stack snapshot of edges so
+    // arbitrary widths still require zero heap allocations.
     let mut saved = [StackEdge::default(); MAX_STACK_EDGES];
     let n = edges.len();
     saved[..n].copy_from_slice(edges);
     let mut tx = r.left;
     while tx < r.right {
-        let tx1 = (tx + TILE_W as i32).min(r.right);
+        let tx1 = (tx + WIDE_TILE_W as i32).min(r.right);
         edges.copy_from_slice(&saved[..n]);
-        fill_edges_tile(dst, edges, tx, tx1, r.top, r.bottom, pm, pm_rb, pm_ga);
+        fill_edges_tile::<WIDE_TILE_W>(dst, edges, tx, tx1, r.top, r.bottom, pm, pm_rb, pm_ga);
         tx = tx1;
     }
 }

@@ -224,7 +224,7 @@ pub fn convert_region_scaled_into(
     if target.len() < required {
         return Err("the window buffer is smaller than the target dimensions");
     }
-    if dst_width == 0 || dst_height == 0 {
+    if dst_width == 0 || dst_height == 0 || damage.is_empty() {
         return Ok(());
     }
     let Some(region) = source_region.intersection(Rect::pixmap(source)) else {
@@ -258,12 +258,99 @@ pub fn convert_region_scaled_into(
         return Ok(());
     }
 
-    // Separable 8.8 fixed-point SWAR bilinear scaler operating strictly on dirty tiles,
-    // tiled horizontally into 2048-pixel L1-resident stack LUTs (zero heap allocations at
-    // any destination width).
-    const TILE: usize = 2048;
-    const LANES: u64 = 0x00ff_00ff_00ff_00ff;
-    const ROUND: u64 = 0x0080_0080_0080_0080;
+    // Separable 8.8 fixed-point bilinear scaler operating strictly on dirty tiles, tiled
+    // horizontally into 1024-pixel L1-resident stack buffers (zero heap allocations at any
+    // destination width). Two cached horizontally resampled source rows eliminate redundant
+    // horizontal work whenever consecutive destination rows share a source row, and storing
+    // contiguous `[u8; 4]` RGBA pixels lets both horizontal (2-pixel/8-byte) and vertical
+    // (4-pixel/16-byte) passes vectorize cleanly in 16-bit SIMD lanes.
+    const TILE: usize = 1024;
+
+    struct TileRow {
+        sy: usize,
+        px: [[u8; 4]; TILE],
+    }
+
+    #[inline(never)]
+    fn resample_row_h(
+        src_row: &[[u8; 4]],
+        x_idx: &[u32],
+        x_wx: &[u16],
+        x_step_one: usize,
+        out: &mut [[u8; 4]],
+    ) {
+        if x_step_one == 0 {
+            if let Some(&idx) = x_idx.first()
+                && let Some(&p) = src_row.get(idx as usize)
+            {
+                out.fill(p);
+            }
+            return;
+        }
+        if src_row.len() < 2 {
+            return;
+        }
+        let s0 = &src_row[..src_row.len() - 1];
+        let s1 = &src_row[1..];
+        let max_ix = s0.len() - 1;
+
+        let (out_pairs, out_rest) = out.as_chunks_mut::<2>();
+        let (idx_pairs, idx_rest) = x_idx.as_chunks::<2>();
+        let (wx_pairs, wx_rest) = x_wx.as_chunks::<2>();
+        for ((d, ixs), wxs) in out_pairs.iter_mut().zip(idx_pairs).zip(wx_pairs) {
+            let i0 = (ixs[0] as usize).min(max_ix);
+            let i1 = (ixs[1] as usize).min(max_ix);
+            let p0 = s0[i0];
+            let q0 = s1[i0];
+            let p1 = s0[i1];
+            let q1 = s1[i1];
+            let a = [p0[0], p0[1], p0[2], p0[3], p1[0], p1[1], p1[2], p1[3]];
+            let b = [q0[0], q0[1], q0[2], q0[3], q1[0], q1[1], q1[2], q1[3]];
+            let w0 = wxs[0];
+            let w1 = wxs[1];
+            let iw0 = 256 - w0;
+            let iw1 = 256 - w1;
+            let w = [w0, w0, w0, w0, w1, w1, w1, w1];
+            let iw = [iw0, iw0, iw0, iw0, iw1, iw1, iw1, iw1];
+            let mut res = [0u8; 8];
+            for k in 0..8 {
+                res[k] = ((u16::from(a[k]) * iw[k] + u16::from(b[k]) * w[k] + 128) >> 8) as u8;
+            }
+            d[0] = [res[0], res[1], res[2], res[3]];
+            d[1] = [res[4], res[5], res[6], res[7]];
+        }
+        for ((d, &ix), &wx) in out_rest.iter_mut().zip(idx_rest).zip(wx_rest) {
+            let ix = (ix as usize).min(max_ix);
+            let p0 = s0[ix];
+            let p1 = s1[ix];
+            let iwx = 256 - wx;
+            for c in 0..4 {
+                d[c] = ((u16::from(p0[c]) * iwx + u16::from(p1[c]) * wx + 128) >> 8) as u8;
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn blend_tile_rows(dst_row: &mut [u32], row0: &[[u8; 4]], row1: &[[u8; 4]], wy: u16) {
+        if wy == 128 {
+            for ((d, &p0), &p1) in dst_row.iter_mut().zip(row0).zip(row1) {
+                let r = ((u16::from(p0[0]) + u16::from(p1[0]) + 1) >> 1) as u8;
+                let g = ((u16::from(p0[1]) + u16::from(p1[1]) + 1) >> 1) as u8;
+                let b = ((u16::from(p0[2]) + u16::from(p1[2]) + 1) >> 1) as u8;
+                *d = u32::from_be_bytes([0xff, r, g, b]);
+            }
+            return;
+        }
+        let iwy = 256 - wy;
+        // Blend contiguous `[u8; 4]` RGBA pixels in 16-bit SIMD lanes without nested
+        // chunk unrolling, then pack `[R, G, B, A]` -> `0xffRRGGBB`.
+        for ((d, &p0), &p1) in dst_row.iter_mut().zip(row0).zip(row1) {
+            let r = ((u16::from(p0[0]) * iwy + u16::from(p1[0]) * wy + 128) >> 8) as u8;
+            let g = ((u16::from(p0[1]) * iwy + u16::from(p1[1]) * wy + 128) >> 8) as u8;
+            let b = ((u16::from(p0[2]) * iwy + u16::from(p1[2]) * wy + 128) >> 8) as u8;
+            *d = u32::from_be_bytes([0xff, r, g, b]);
+        }
+    }
 
     let sx_scale = sw as f64 / dw as f64;
     let sy_scale = sh as f64 / dh as f64;
@@ -281,6 +368,16 @@ pub fn convert_region_scaled_into(
 
     let mut x_idx = [0u32; TILE];
     let mut x_wx = [0u16; TILE];
+    let mut rows = [
+        TileRow {
+            sy: usize::MAX,
+            px: [[0; 4]; TILE],
+        },
+        TileRow {
+            sy: usize::MAX,
+            px: [[0; 4]; TILE],
+        },
+    ];
 
     for r in damage.rects().iter().filter_map(|r| r.intersection(region)) {
         let rx0 = (r.left - region.left) as f64;
@@ -312,9 +409,16 @@ pub fn convert_region_scaled_into(
                     x_wx[k] = ((fx - ix as f64) * 256.0).round() as u16;
                 }
             }
+            // Invalidate row cache for the new horizontal tile.
+            rows[0].sy = usize::MAX;
+            rows[1].sy = usize::MAX;
+
+            let idx_slice = &x_idx[..tw];
+            let wx_slice = &x_wx[..tw];
+
             for dy in dy0..dy1 {
                 let (sy0, sy1, wy) = if sh == 1 {
-                    (region.top as usize, region.top as usize, 0u64)
+                    (region.top as usize, region.top as usize, 0u16)
                 } else {
                     let fy = ((dy as f64 + 0.5) * sy_scale - 0.5).clamp(0.0, (sh - 1) as f64);
                     let iy = (fy.floor() as usize).min(max_sy);
@@ -322,45 +426,87 @@ pub fn convert_region_scaled_into(
                     (
                         sy,
                         sy + y_step_one,
-                        ((fy - iy as f64) * 256.0).round() as u64,
+                        ((fy - iy as f64) * 256.0).round() as u16,
                     )
                 };
-                let iwy = 256 - wy;
-                let row0 = &src_pixels[sy0 * src_stride..(sy0 + 1) * src_stride];
-                let row1 = &src_pixels[sy1 * src_stride..(sy1 + 1) * src_stride];
                 let dst_row = &mut target[dy * dw + tile_x..dy * dw + tile_x + tw];
 
-                for ((d, &ix), &wx) in dst_row.iter_mut().zip(&x_idx[..tw]).zip(&x_wx[..tw]) {
-                    let ix = ix as usize;
-                    let wx = u64::from(wx);
-                    let iwx = 256 - wx;
-                    let ix1 = ix + x_step_one;
-                    let p00 = unpack_lanes(row0[ix]);
-                    let p10 = unpack_lanes(row0[ix1]);
-                    let p01 = unpack_lanes(row1[ix]);
-                    let p11 = unpack_lanes(row1[ix1]);
-                    let h0 = ((p00 * iwx + p10 * wx + ROUND) >> 8) & LANES;
-                    let h1 = ((p01 * iwx + p11 * wx + ROUND) >> 8) & LANES;
-                    let v = ((h0 * iwy + h1 * wy + ROUND) >> 8) & LANES;
-                    // Lanes hold R at bit 0, B at bit 16, G at bit 32, A at bit 48.
-                    *d = 0xff00_0000
-                        | (((v & 0xff) as u32) << 16)
-                        | (((v >> 24) as u32) & 0xff00)
-                        | (((v >> 16) as u32) & 0xff);
+                if wy == 0 || sy0 == sy1 {
+                    let slot = if rows[0].sy == sy0 {
+                        0
+                    } else if rows[1].sy == sy0 {
+                        1
+                    } else {
+                        let src_row = &src_pixels[sy0 * src_stride..(sy0 + 1) * src_stride];
+                        resample_row_h(
+                            src_row,
+                            idx_slice,
+                            wx_slice,
+                            x_step_one,
+                            &mut rows[0].px[..tw],
+                        );
+                        rows[0].sy = sy0;
+                        0
+                    };
+                    pack_row_opaque(dst_row, &rows[slot].px[..tw]);
+                    continue;
                 }
+                if wy == 256 {
+                    let slot = if rows[1].sy == sy1 {
+                        1
+                    } else if rows[0].sy == sy1 {
+                        0
+                    } else {
+                        let src_row = &src_pixels[sy1 * src_stride..(sy1 + 1) * src_stride];
+                        resample_row_h(
+                            src_row,
+                            idx_slice,
+                            wx_slice,
+                            x_step_one,
+                            &mut rows[1].px[..tw],
+                        );
+                        rows[1].sy = sy1;
+                        1
+                    };
+                    pack_row_opaque(dst_row, &rows[slot].px[..tw]);
+                    continue;
+                }
+
+                // Reuse any cached row slot matching `sy0` or `sy1` with zero copies.
+                let i0 = if rows[0].sy == sy0 {
+                    0
+                } else if rows[1].sy == sy0 {
+                    1
+                } else {
+                    let slot = usize::from(rows[0].sy == sy1);
+                    let src0 = &src_pixels[sy0 * src_stride..(sy0 + 1) * src_stride];
+                    resample_row_h(
+                        src0,
+                        idx_slice,
+                        wx_slice,
+                        x_step_one,
+                        &mut rows[slot].px[..tw],
+                    );
+                    rows[slot].sy = sy0;
+                    slot
+                };
+                let i1 = 1 - i0;
+                if rows[i1].sy != sy1 {
+                    let src1 = &src_pixels[sy1 * src_stride..(sy1 + 1) * src_stride];
+                    resample_row_h(
+                        src1,
+                        idx_slice,
+                        wx_slice,
+                        x_step_one,
+                        &mut rows[i1].px[..tw],
+                    );
+                    rows[i1].sy = sy1;
+                }
+                blend_tile_rows(dst_row, &rows[i0].px[..tw], &rows[i1].px[..tw], wy);
             }
             tile_x += tw;
         }
         out_damage.push(Rect::new(dx0 as i32, dy0 as i32, dx1 as i32, dy1 as i32));
     }
     Ok(())
-}
-
-/// Unpack little-endian `[R, G, B, A]` into four 16-bit lanes in a `u64`:
-/// `R` at bits 0..8, `B` at bits 16..24, `G` at bits 32..40, `A` at bits 48..56.
-#[inline(always)]
-pub(crate) fn unpack_lanes(p: [u8; 4]) -> u64 {
-    const LANES: u64 = 0x00ff_00ff_00ff_00ff;
-    let w = u64::from(u32::from_le_bytes(p));
-    (w | (w << 24)) & LANES
 }

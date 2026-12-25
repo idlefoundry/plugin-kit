@@ -489,28 +489,39 @@ impl CompactLayer {
                 }
                 let start = x;
                 let mut all_opaque = true;
-                let mut any_opaque = false;
+                let (mut best_op_lo, mut best_op_hi) = (start, start);
+                let mut cur_op_lo = usize::MAX;
                 while let Some(chunk) = row[x..].first_chunk::<16>() {
                     let mut any_zero = false;
                     let mut blk_all_op = true;
-                    let mut blk_any_op = false;
                     for p in chunk {
                         let a = p[3];
                         any_zero |= a == 0;
                         blk_all_op &= a == 255;
-                        blk_any_op |= a == 255;
                     }
                     if any_zero {
                         break;
                     }
                     all_opaque &= blk_all_op;
-                    any_opaque |= blk_any_op;
+                    if blk_all_op {
+                        if cur_op_lo == usize::MAX {
+                            cur_op_lo = x;
+                        }
+                    } else if cur_op_lo != usize::MAX {
+                        if x - cur_op_lo > best_op_hi - best_op_lo {
+                            best_op_lo = cur_op_lo;
+                            best_op_hi = x;
+                        }
+                        cur_op_lo = usize::MAX;
+                    }
                     x += 16;
                 }
+                if cur_op_lo != usize::MAX && x - cur_op_lo > best_op_hi - best_op_lo {
+                    best_op_lo = cur_op_lo;
+                    best_op_hi = x;
+                }
                 while x < w && row[x][3] != 0 {
-                    let op = row[x][3] == 255;
-                    all_opaque &= op;
-                    any_opaque |= op;
+                    all_opaque &= row[x][3] == 255;
                     x += 1;
                 }
                 let yi = y as i32;
@@ -523,34 +534,14 @@ impl CompactLayer {
                 let run_len = x - start;
                 let (opaque_off, opaque_len) = if all_opaque {
                     (CompactRun::ALL_OPAQUE_SENTINEL, 0)
-                } else if any_opaque && run_len >= 16 {
-                    let (mut best_lo, mut best_hi) = (0usize, 0usize);
-                    let mut cur_lo = usize::MAX;
-                    for (i, p) in row[start..x].iter().enumerate() {
-                        if p[3] == 255 {
-                            if cur_lo == usize::MAX {
-                                cur_lo = i;
-                            }
-                        } else if cur_lo != usize::MAX {
-                            if i - cur_lo > best_hi - best_lo {
-                                best_lo = cur_lo;
-                                best_hi = i;
-                            }
-                            cur_lo = usize::MAX;
-                        }
-                    }
-                    if cur_lo != usize::MAX && run_len - cur_lo > best_hi - best_lo {
-                        best_lo = cur_lo;
-                        best_hi = run_len;
-                    }
-                    let len = best_hi - best_lo;
-                    if len > 0 && best_lo < usize::from(u16::MAX) && len <= usize::from(u16::MAX) {
-                        (best_lo as u16, len as u16)
+                } else {
+                    let off = best_op_lo - start;
+                    let len = best_op_hi - best_op_lo;
+                    if len > 0 && off < usize::from(u16::MAX) && len <= usize::from(u16::MAX) {
+                        (off as u16, len as u16)
                     } else {
                         (0, 0)
                     }
-                } else {
-                    (0, 0)
                 };
                 runs.push(CompactRun {
                     y: yi,
@@ -713,9 +704,13 @@ impl CompactLayer {
         let (ax, ay) = (i64::from(at.0), i64::from(at.1));
         let y1_64 = i64::from(y1);
 
-        // Cache merged, sorted, disjoint active x-intervals across every scanline in the
-        // current vertical band `[y, valid_until_y)` so consecutive rows with identical active
-        // damage rectangles reuse the merged interval list with zero rescanning or re-sorting.
+        // Cache merged, sorted, disjoint active x-intervals across each constant vertical band
+        // `[y, valid_until_y)` in a 128-slot stack buffer. When a scanline has >128 truly
+        // disjoint intervals, sweep x-windows of at least 64 disjoint intervals per pass so
+        // arbitrary damage counts remain zero-allocation and avoid O(N^2) per-interval scans.
+        const IV_CAP: usize = 128;
+        const IV_KEEP: usize = 64;
+
         #[inline]
         fn sort_and_merge_intervals(ivs: &mut [(i32, i32)], count: usize) -> usize {
             if count <= 1 {
@@ -735,127 +730,194 @@ impl CompactLayer {
             m + 1
         }
 
-        let mut cached_y = i32::MIN;
-        let mut valid_until_y = i32::MIN;
-        let mut row_ivs = [(0i32, 0i32); 128];
-        let mut n_row_ivs = 0usize;
-        let mut row_overflow = false;
-        let mut iv_cursor = 0usize;
+        #[inline]
+        fn collect_window(
+            rects: &[Rect],
+            frame_box: Rect,
+            y: i32,
+            x_lo: i32,
+            ivs: &mut [(i32, i32); IV_CAP],
+            valid_until_y: Option<&mut i32>,
+        ) -> (usize, i32) {
+            let mut n = 0usize;
+            let mut cutoff = frame_box.right;
+            let mut valid = valid_until_y;
+            for r in rects {
+                if r.bottom <= y {
+                    continue;
+                }
+                let hi = r.right.min(frame_box.right);
+                if hi <= x_lo {
+                    continue;
+                }
+                if r.top > y {
+                    if let Some(v) = valid.as_deref_mut()
+                        && r.left < frame_box.right
+                    {
+                        *v = (*v).min(r.top);
+                    }
+                    continue;
+                }
+                if let Some(v) = valid.as_deref_mut()
+                    && r.left < frame_box.right
+                {
+                    *v = (*v).min(r.bottom);
+                }
+                let lo = r.left.max(x_lo);
+                if lo >= hi || lo >= cutoff {
+                    continue;
+                }
+                if n == IV_CAP {
+                    n = sort_and_merge_intervals(ivs, n);
+                    if n == IV_CAP {
+                        cutoff = ivs[IV_KEEP].0;
+                        n = IV_KEEP;
+                        if lo >= cutoff {
+                            continue;
+                        }
+                    }
+                }
+                ivs[n] = (lo, hi);
+                n += 1;
+            }
+            n = sort_and_merge_intervals(ivs, n);
+            (n, cutoff)
+        }
 
-        for run in &self.runs[first..] {
-            let y64 = i64::from(run.y) + ay;
+        #[inline]
+        fn draw_row_intervals(
+            layer: &CompactLayer,
+            row_runs: &[CompactRun],
+            ivs: &[(i32, i32)],
+            ax: i64,
+            dst_pixels: &mut [[u8; 4]],
+            dst_row_off: usize,
+        ) {
+            if ivs.is_empty() {
+                return;
+            }
+            let mut iv_cursor = 0usize;
+            let n_ivs = ivs.len();
+            for run in row_runs {
+                let run_left = i64::from(run.left) + ax;
+                let run_right = run_left + i64::from(run.len);
+                while iv_cursor < n_ivs && i64::from(ivs[iv_cursor].1) <= run_left {
+                    iv_cursor += 1;
+                }
+                let mut k = iv_cursor;
+                while k < n_ivs {
+                    let (s, e) = ivs[k];
+                    let s64 = i64::from(s);
+                    if s64 >= run_right {
+                        break;
+                    }
+                    let e64 = i64::from(e);
+                    let left = run_left.max(s64);
+                    let right = run_right.min(e64);
+                    if left < right {
+                        layer.draw_run_span(run, run_left, left, right, dst_pixels, dst_row_off);
+                    }
+                    if e64 <= run_right {
+                        iv_cursor = k + 1;
+                    }
+                    k += 1;
+                }
+            }
+        }
+
+        let mut valid_until_y = i32::MIN;
+        let mut row_ivs = [(0i32, 0i32); IV_CAP];
+        let mut n_row_ivs = 0usize;
+
+        let mut idx = first;
+        while idx < self.runs.len() {
+            let run_y = self.runs[idx].y;
+            let y64 = i64::from(run_y) + ay;
             if y64 >= y1_64 {
                 break;
             }
-            let y = y64 as i32;
-            if y != cached_y {
-                cached_y = y;
-                iv_cursor = 0;
-                if y >= valid_until_y {
-                    n_row_ivs = 0;
-                    row_overflow = false;
-                    valid_until_y = y1;
-                    if nc <= clips.len() {
-                        for c in &clips[..nc] {
-                            if c.bottom <= y {
-                                continue;
-                            }
-                            if c.top > y {
-                                valid_until_y = valid_until_y.min(c.top);
-                                continue;
-                            }
-                            valid_until_y = valid_until_y.min(c.bottom);
-                            row_ivs[n_row_ivs] = (c.left, c.right);
-                            n_row_ivs += 1;
-                        }
-                        n_row_ivs = sort_and_merge_intervals(&mut row_ivs, n_row_ivs);
-                    } else {
-                        for r in damage.rects() {
-                            if r.bottom <= y {
-                                continue;
-                            }
-                            let lo = r.left.max(frame_box.left);
-                            let hi = r.right.min(frame_box.right);
-                            if lo >= hi {
-                                continue;
-                            }
-                            if r.top > y {
-                                valid_until_y = valid_until_y.min(r.top);
-                                continue;
-                            }
-                            valid_until_y = valid_until_y.min(r.bottom);
-                            if !row_overflow {
-                                if n_row_ivs == row_ivs.len() {
-                                    n_row_ivs = sort_and_merge_intervals(&mut row_ivs, n_row_ivs);
-                                }
-                                if n_row_ivs < row_ivs.len() {
-                                    row_ivs[n_row_ivs] = (lo, hi);
-                                    n_row_ivs += 1;
-                                } else {
-                                    row_overflow = true;
-                                }
-                            }
-                        }
-                        if !row_overflow {
-                            n_row_ivs = sort_and_merge_intervals(&mut row_ivs, n_row_ivs);
-                        }
-                    }
-                }
+            let mut row_end = idx + 1;
+            while row_end < self.runs.len() && self.runs[row_end].y == run_y {
+                row_end += 1;
             }
+            let row_runs = &self.runs[idx..row_end];
+            idx = row_end;
 
-            let run_left = i64::from(run.left) + ax;
-            let run_right = run_left + i64::from(run.len);
+            let y = y64 as i32;
             let dst_row_off = y as usize * dst_w;
 
-            if row_overflow {
-                let mut x = run_left.max(i64::from(frame_box.left)) as i32;
-                let end = run_right.min(i64::from(frame_box.right)) as i32;
-                while x < end {
-                    let Some(r) = damage
-                        .rects()
-                        .iter()
-                        .filter(|c| c.top <= y && y < c.bottom && c.right > x && c.left < end)
-                        .min_by_key(|c| c.left)
-                    else {
-                        break;
-                    };
-                    let right = r.right.min(end);
-                    let left = x.max(r.left);
-                    if left < right {
-                        self.draw_run_span(
-                            run,
-                            run_left,
-                            i64::from(left),
-                            i64::from(right),
-                            dst_pixels,
-                            dst_row_off,
-                        );
-                    }
-                    x = right;
-                }
+            if y < valid_until_y {
+                draw_row_intervals(
+                    self,
+                    row_runs,
+                    &row_ivs[..n_row_ivs],
+                    ax,
+                    dst_pixels,
+                    dst_row_off,
+                );
                 continue;
             }
 
-            while iv_cursor < n_row_ivs && i64::from(row_ivs[iv_cursor].1) <= run_left {
-                iv_cursor += 1;
-            }
-            let mut k = iv_cursor;
-            while k < n_row_ivs {
-                let (s, e) = row_ivs[k];
-                let s64 = i64::from(s);
-                if s64 >= run_right {
-                    break;
+            if nc <= clips.len() {
+                n_row_ivs = 0;
+                valid_until_y = y1;
+                for c in &clips[..nc] {
+                    if c.bottom <= y {
+                        continue;
+                    }
+                    if c.top > y {
+                        valid_until_y = valid_until_y.min(c.top);
+                        continue;
+                    }
+                    valid_until_y = valid_until_y.min(c.bottom);
+                    row_ivs[n_row_ivs] = (c.left, c.right);
+                    n_row_ivs += 1;
                 }
-                let e64 = i64::from(e);
-                let left = run_left.max(s64);
-                let right = run_right.min(e64);
-                if left < right {
-                    self.draw_run_span(run, run_left, left, right, dst_pixels, dst_row_off);
+                n_row_ivs = sort_and_merge_intervals(&mut row_ivs, n_row_ivs);
+                draw_row_intervals(
+                    self,
+                    row_runs,
+                    &row_ivs[..n_row_ivs],
+                    ax,
+                    dst_pixels,
+                    dst_row_off,
+                );
+            } else {
+                valid_until_y = y1;
+                let (n, cutoff) = collect_window(
+                    damage.rects(),
+                    frame_box,
+                    y,
+                    frame_box.left,
+                    &mut row_ivs,
+                    Some(&mut valid_until_y),
+                );
+                n_row_ivs = n;
+                draw_row_intervals(self, row_runs, &row_ivs[..n], ax, dst_pixels, dst_row_off);
+                if cutoff < frame_box.right {
+                    valid_until_y = y + 1;
+                    let mut x_lo = if n > 0 {
+                        cutoff.max(row_ivs[n - 1].1)
+                    } else {
+                        cutoff
+                    };
+                    while x_lo < frame_box.right {
+                        let (bn, next_cutoff) =
+                            collect_window(damage.rects(), frame_box, y, x_lo, &mut row_ivs, None);
+                        if bn == 0 {
+                            break;
+                        }
+                        draw_row_intervals(
+                            self,
+                            row_runs,
+                            &row_ivs[..bn],
+                            ax,
+                            dst_pixels,
+                            dst_row_off,
+                        );
+                        x_lo = next_cutoff.max(row_ivs[bn - 1].1);
+                    }
                 }
-                if e64 <= run_right {
-                    iv_cursor = k + 1;
-                }
-                k += 1;
             }
         }
     }

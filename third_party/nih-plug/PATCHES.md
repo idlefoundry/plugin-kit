@@ -114,9 +114,11 @@ host, the editor and the saved state would not see:
       is armed.
     - **The standalone:** set at once; no host to tell (`src/wrapper/standalone/`).
 
-    Each wrapper reserves room for 1024 such changes a process call when it is made
-    (`OWN_PARAM_CHANGES`, `src/wrapper/util.rs`), so nothing is allocated, locked or waited for
-    on the audio thread; past it a change is set but not told, and the call returns `false`.
+    Each wrapper originally reserved room for 1024 such changes a process call when it was made
+    (`OWN_PARAM_CHANGES`, `src/wrapper/util.rs`), so nothing was allocated, locked or waited for
+    on the audio thread; in CLAP this dedicated queue was later unified into the fixed-capacity
+    monotonic output staging buffer of change 27 (which flushes sorted batches on overflow instead
+    of dropping).
     And **at one sample, the host's parameter changes come before the events the plugin reads**,
     whatever the host's order, so that a controller setting a parameter follows the automation of
     it at that sample rather than winning or losing by chance: in VST3 the process call's events
@@ -367,23 +369,31 @@ Then update the commit above, and `nih_plug_xtask`'s `rev` in each plug-in's wor
     `src/context/gui.rs`, and by the in-process CLAP integration and zero-allocation regression
     tests in `crates/plugin-kit-test/tests/clap_nonfinite.rs`.
 
-27. **CLAP event I/O streams directly from/to the host's event lists with zero RT allocations.**
+27. **CLAP event I/O eliminates RT heap growth while preserving monotonic timestamp ordering.**
     Previously `Wrapper::new` allocated `VecDeque::with_capacity(512)` for both `input_events`
     and `output_events`, and `handle_in_event` / `WrapperProcessContext::send_event` pushed
     unboundedly, triggering real-time heap reallocations as soon as a block exceeded 512 MIDI,
     note, expression, or polyphonic modulation events (and even during `clap_plugin_params::flush`
     where buffered note events were never read).
-    - `WrapperProcessContext` (`src/wrapper/clap/context.rs`) now borrows the host's
+    - `WrapperProcessContext` (`src/wrapper/clap/context.rs`) borrows the host's
       `clap_input_events` over each sub-block's `[event_start_idx, event_end_idx)` range and
       decodes note, MIDI, note-expression, poly-modulation, and mono-automation events lazily in
       `next_event()`. No input events are buffered or dropped for any burst size.
-    - `handle_in_events_until` (`src/wrapper/clap/wrapper.rs`) caches the end of each verified
-      same-timestamp group so `split_before` remains O(n) under large simultaneous bursts, and
-      `ext_params_flush` applies parameter updates without spooling note events.
-    - Queued GUI parameter edits (`output_parameter_events`) flush at `block_start` before
-      `Plugin::process()`, and `send_event()` and `set_parameter_normalized()` stream directly to
-      the host's `clap_output_events`, eliminating both `output_events` and `own_param_changes`
-      heap queues while preserving monotonic output timestamps.
+    - `handle_in_events_until` (`src/wrapper/clap/wrapper.rs`) checks every event uniformly
+      (including `start_idx` itself, so a lone automation event at `time > block_start` splits
+      before applying), clamps split boundaries to `total_buffer_len - 1` so out-of-range host
+      timestamps can never construct oversized audio slices, caches verified same-timestamp groups
+      so `split_before` remains O(n) under large simultaneous bursts, and lets `ext_params_flush`
+      apply parameter updates without spooling note events.
+    - Queued GUI parameter edits (`output_parameter_events`) flush at `block_start` (floored by
+      `min_output_time`) before `Plugin::process()`. Plugin-emitted `send_event()` and
+      `set_parameter_normalized()` events share a single preallocated fixed-capacity staging
+      buffer (`STAGED_OUTPUT_EVENTS_CAPACITY = 1024`, replacing `output_events` and
+      `own_param_changes`) that never grows on the audio thread: at each sub-block boundary — and
+      immediately mid-sub-block if capacity is reached — staged events are sorted strictly in-place
+      (`sort_unstable_by_key` on `(time, seq)`) and flushed to `clap_output_events` under a
+      monotonic `min_output_time` floor so CLAP's non-decreasing `header.time` invariant holds
+      even for out-of-order mixed events or bursts exceeding 1,024 events.
     - `pending_state_updates` guards the zero-capacity GUI state-restore channel check at the end
       of `process()` so the hot path avoids touching `crossbeam-channel` when no state restore is
       pending.

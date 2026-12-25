@@ -152,8 +152,14 @@ static TEST_MUTEX: Mutex<()> = Mutex::new(());
 
 const POLY_MOD_CUTOFF_ID: u32 = 1;
 
+const EMIT_MODE_ORDERED: usize = 0;
+const EMIT_MODE_MIXED_OUT_OF_ORDER_PAIR: usize = 1;
+const EMIT_MODE_OUT_OF_ORDER_BURST: usize = 2;
+
 struct ProbeMetrics {
     sub_blocks: AtomicUsize,
+    total_frames_processed: AtomicUsize,
+    max_sub_block_frames: AtomicUsize,
     total_events: AtomicUsize,
     note_on: AtomicUsize,
     note_off: AtomicUsize,
@@ -164,9 +170,13 @@ struct ProbeMetrics {
     midi_cc: AtomicUsize,
     out_of_order: AtomicUsize,
     last_cc_timing: AtomicU32,
+    cc1_sub_block: AtomicUsize,
+    cc1_rel_timing: AtomicU32,
+    cc1_observed_gain_bits: AtomicU32,
     note_on_by_key: [AtomicU32; 128],
     note_off_by_key: [AtomicU32; 128],
     // Configured by tests before `process()` to emit output event bursts on the audio thread.
+    emit_mode: AtomicUsize,
     emit_output_events: AtomicUsize,
     emit_own_param_every: AtomicUsize,
     own_param_accepted: AtomicUsize,
@@ -176,6 +186,8 @@ impl ProbeMetrics {
     const fn new() -> Self {
         Self {
             sub_blocks: AtomicUsize::new(0),
+            total_frames_processed: AtomicUsize::new(0),
+            max_sub_block_frames: AtomicUsize::new(0),
             total_events: AtomicUsize::new(0),
             note_on: AtomicUsize::new(0),
             note_off: AtomicUsize::new(0),
@@ -186,8 +198,12 @@ impl ProbeMetrics {
             midi_cc: AtomicUsize::new(0),
             out_of_order: AtomicUsize::new(0),
             last_cc_timing: AtomicU32::new(0),
+            cc1_sub_block: AtomicUsize::new(0),
+            cc1_rel_timing: AtomicU32::new(u32::MAX),
+            cc1_observed_gain_bits: AtomicU32::new(0),
             note_on_by_key: [const { AtomicU32::new(0) }; 128],
             note_off_by_key: [const { AtomicU32::new(0) }; 128],
+            emit_mode: AtomicUsize::new(EMIT_MODE_ORDERED),
             emit_output_events: AtomicUsize::new(0),
             emit_own_param_every: AtomicUsize::new(0),
             own_param_accepted: AtomicUsize::new(0),
@@ -196,6 +212,8 @@ impl ProbeMetrics {
 
     fn reset(&self) {
         self.sub_blocks.store(0, Ordering::Relaxed);
+        self.total_frames_processed.store(0, Ordering::Relaxed);
+        self.max_sub_block_frames.store(0, Ordering::Relaxed);
         self.total_events.store(0, Ordering::Relaxed);
         self.note_on.store(0, Ordering::Relaxed);
         self.note_off.store(0, Ordering::Relaxed);
@@ -206,12 +224,16 @@ impl ProbeMetrics {
         self.midi_cc.store(0, Ordering::Relaxed);
         self.out_of_order.store(0, Ordering::Relaxed);
         self.last_cc_timing.store(0, Ordering::Relaxed);
+        self.cc1_sub_block.store(0, Ordering::Relaxed);
+        self.cc1_rel_timing.store(u32::MAX, Ordering::Relaxed);
+        self.cc1_observed_gain_bits.store(0, Ordering::Relaxed);
         for slot in &self.note_on_by_key {
             slot.store(0, Ordering::Relaxed);
         }
         for slot in &self.note_off_by_key {
             slot.store(0, Ordering::Relaxed);
         }
+        self.emit_mode.store(EMIT_MODE_ORDERED, Ordering::Relaxed);
         self.emit_output_events.store(0, Ordering::Relaxed);
         self.emit_own_param_every.store(0, Ordering::Relaxed);
         self.own_param_accepted.store(0, Ordering::Relaxed);
@@ -278,7 +300,14 @@ impl Plugin for EventRtPlugin {
         _: &mut AuxiliaryBuffers,
         context: &mut impl ProcessContext<Self>,
     ) -> ProcessStatus {
-        PROBE_METRICS.sub_blocks.fetch_add(1, Ordering::Relaxed);
+        let sub_block_idx = PROBE_METRICS.sub_blocks.fetch_add(1, Ordering::Relaxed) + 1;
+        let samples = buffer.samples();
+        PROBE_METRICS
+            .total_frames_processed
+            .fetch_add(samples, Ordering::Relaxed);
+        PROBE_METRICS
+            .max_sub_block_frames
+            .fetch_max(samples, Ordering::Relaxed);
         let mut prev_timing = 0u32;
         while let Some(event) = context.next_event() {
             let timing = event.timing();
@@ -311,71 +340,127 @@ impl Plugin for EventRtPlugin {
                 NoteEvent::MonoAutomation { .. } => {
                     PROBE_METRICS.mono_auto.fetch_add(1, Ordering::Relaxed);
                 }
-                NoteEvent::MidiCC { timing, .. } => {
+                NoteEvent::MidiCC { timing, cc, .. } => {
                     PROBE_METRICS.midi_cc.fetch_add(1, Ordering::Relaxed);
                     PROBE_METRICS
                         .last_cc_timing
                         .store(timing, Ordering::Relaxed);
+                    if cc == 1 {
+                        PROBE_METRICS
+                            .cc1_sub_block
+                            .store(sub_block_idx, Ordering::Relaxed);
+                        PROBE_METRICS
+                            .cc1_rel_timing
+                            .store(timing, Ordering::Relaxed);
+                        PROBE_METRICS
+                            .cc1_observed_gain_bits
+                            .store(self.params.gain.value().to_bits(), Ordering::Relaxed);
+                    }
                 }
                 _ => {}
             }
         }
 
+        let emit_mode = PROBE_METRICS.emit_mode.load(Ordering::Relaxed);
         let emit_count = PROBE_METRICS.emit_output_events.load(Ordering::Relaxed);
         let own_param_every = PROBE_METRICS.emit_own_param_every.load(Ordering::Relaxed);
-        if emit_count > 0 {
-            let frames = buffer.samples().max(1);
-            for i in 0..emit_count {
-                let timing = ((i * frames) / emit_count).min(frames - 1) as u32;
-                if own_param_every > 0 && i % own_param_every == 0 {
-                    let normalized = ((i % 100) as f32) / 100.0;
-                    if context.set_parameter_normalized(
-                        self.params.gain.as_ptr(),
-                        normalized,
-                        timing,
-                    ) {
-                        PROBE_METRICS
-                            .own_param_accepted
-                            .fetch_add(1, Ordering::Relaxed);
+        match emit_mode {
+            EMIT_MODE_MIXED_OUT_OF_ORDER_PAIR => {
+                // Emit MIDI at sample 12 FIRST, then an own-parameter change at sample 3 SECOND.
+                context.send_event(NoteEvent::NoteOn {
+                    timing: 12,
+                    voice_id: Some(sub_block_idx as i32),
+                    channel: 0,
+                    note: 60,
+                    velocity: 0.8,
+                });
+                if context.set_parameter_normalized(self.params.cutoff.as_ptr(), 0.4, 3) {
+                    PROBE_METRICS
+                        .own_param_accepted
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            EMIT_MODE_OUT_OF_ORDER_BURST if emit_count > 0 => {
+                let frames = buffer.samples().max(1);
+                for i in 0..emit_count {
+                    // Deliberately non-monotonic / reverse-modulo timestamps across the block.
+                    let timing = ((frames - 1) - (i % frames)) as u32;
+                    if i % 8 == 0 {
+                        let normalized = ((i % 100) as f32) / 100.0;
+                        if context.set_parameter_normalized(
+                            self.params.cutoff.as_ptr(),
+                            normalized,
+                            timing,
+                        ) {
+                            PROBE_METRICS
+                                .own_param_accepted
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
+                    } else {
+                        context.send_event(NoteEvent::MidiCC {
+                            timing,
+                            channel: 0,
+                            cc: 74,
+                            value: ((i % 128) as f32) / 127.0,
+                        });
                     }
                 }
-                let ev = match i % 5 {
-                    0 => NoteEvent::NoteOn {
-                        timing,
-                        voice_id: Some(i as i32),
-                        channel: 0,
-                        note: (36 + (i % 64)) as u8,
-                        velocity: 0.75,
-                    },
-                    1 => NoteEvent::PolyTuning {
-                        timing,
-                        voice_id: Some((i - 1) as i32),
-                        channel: 0,
-                        note: (36 + ((i - 1) % 64)) as u8,
-                        tuning: 0.25,
-                    },
-                    2 => NoteEvent::NoteOff {
-                        timing,
-                        voice_id: Some((i - 2) as i32),
-                        channel: 0,
-                        note: (36 + ((i - 2) % 64)) as u8,
-                        velocity: 0.5,
-                    },
-                    3 => NoteEvent::VoiceTerminated {
-                        timing,
-                        voice_id: Some((i - 3) as i32),
-                        channel: 0,
-                        note: (36 + ((i - 3) % 64)) as u8,
-                    },
-                    _ => NoteEvent::MidiCC {
-                        timing,
-                        channel: 0,
-                        cc: 74,
-                        value: ((i % 128) as f32) / 127.0,
-                    },
-                };
-                context.send_event(ev);
             }
+            _ if emit_count > 0 => {
+                let frames = buffer.samples().max(1);
+                for i in 0..emit_count {
+                    let timing = ((i * frames) / emit_count).min(frames - 1) as u32;
+                    if own_param_every > 0 && i % own_param_every == 0 {
+                        let normalized = ((i % 100) as f32) / 100.0;
+                        if context.set_parameter_normalized(
+                            self.params.gain.as_ptr(),
+                            normalized,
+                            timing,
+                        ) {
+                            PROBE_METRICS
+                                .own_param_accepted
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    let ev = match i % 5 {
+                        0 => NoteEvent::NoteOn {
+                            timing,
+                            voice_id: Some(i as i32),
+                            channel: 0,
+                            note: (36 + (i % 64)) as u8,
+                            velocity: 0.75,
+                        },
+                        1 => NoteEvent::PolyTuning {
+                            timing,
+                            voice_id: Some((i - 1) as i32),
+                            channel: 0,
+                            note: (36 + ((i - 1) % 64)) as u8,
+                            tuning: 0.25,
+                        },
+                        2 => NoteEvent::NoteOff {
+                            timing,
+                            voice_id: Some((i - 2) as i32),
+                            channel: 0,
+                            note: (36 + ((i - 2) % 64)) as u8,
+                            velocity: 0.5,
+                        },
+                        3 => NoteEvent::VoiceTerminated {
+                            timing,
+                            voice_id: Some((i - 3) as i32),
+                            channel: 0,
+                            note: (36 + ((i - 3) % 64)) as u8,
+                        },
+                        _ => NoteEvent::MidiCC {
+                            timing,
+                            channel: 0,
+                            cc: 74,
+                            value: ((i % 128) as f32) / 127.0,
+                        },
+                    };
+                    context.send_event(ev);
+                }
+            }
+            _ => {}
         }
 
         let gain = self.params.gain.value();
@@ -669,7 +754,7 @@ impl RawClapInstance {
         }
     }
 
-    fn params_ext(&self) -> &'static clap_plugin_params {
+    fn params_ext(&self) -> &clap_plugin_params {
         // SAFETY: standard CLAP params extension queried from a live initialized plugin.
         let ptr = unsafe {
             ((*self.plugin).get_extension.expect("get_extension"))(
@@ -679,7 +764,7 @@ impl RawClapInstance {
             .cast::<clap_plugin_params>()
         };
         assert!(!ptr.is_null());
-        // SAFETY: static vtable inside the wrapper.
+        // SAFETY: vtable lives inside `self.plugin` for at least `&self`.
         unsafe { &*ptr }
     }
 
@@ -1181,6 +1266,25 @@ fn sample_accurate_split_large_burst_preserves_ordering_and_zero_allocs() {
     assert_eq!(PROBE_METRICS.mono_auto.load(Ordering::Relaxed), 1);
     assert_eq!(PROBE_METRICS.out_of_order.load(Ordering::Relaxed), 0);
 
+    // Explicitly verify `split_before`: the sentinel CC1 at t=16 preceding Gain=0.50 at t=16
+    // MUST arrive in sub-block 2 ([16..40)) at relative timing 0 AFTER Gain=0.50 took effect.
+    // Disabling `split_before` would deliver it in sub-block 1 at timing 16 with Gain=0.25.
+    assert_eq!(
+        PROBE_METRICS.cc1_sub_block.load(Ordering::Relaxed),
+        2,
+        "split_before must defer same-sample CC1 into sub-block 2"
+    );
+    assert_eq!(
+        PROBE_METRICS.cc1_rel_timing.load(Ordering::Relaxed),
+        0,
+        "deferred CC1 must carry relative timing 0 in sub-block 2"
+    );
+    let cc1_gain = f32::from_bits(PROBE_METRICS.cc1_observed_gain_bits.load(Ordering::Relaxed));
+    assert!(
+        (cc1_gain - 0.50).abs() < 1e-6,
+        "deferred CC1 must observe updated Gain=0.50, got {cc1_gain}"
+    );
+
     // Every NoteOn key received an exact matching number of NoteOffs.
     for key in 0..128usize {
         assert_eq!(
@@ -1206,4 +1310,236 @@ fn sample_accurate_split_large_burst_preserves_ordering_and_zero_allocs() {
     }
     assert!((inst.get_value(gain_id) - 0.75).abs() < 1e-6);
     assert!((inst.get_value(cutoff_id) - 0.625).abs() < 1e-6);
+}
+
+#[test]
+fn mixed_out_of_order_send_event_and_own_param_emit_monotonically_across_sub_blocks() {
+    let _lock = TEST_MUTEX.lock().expect("test lock");
+
+    const FRAMES: usize = 64;
+    let mut in_l = [1.0_f32; FRAMES];
+    let mut in_r = [1.0_f32; FRAMES];
+    let mut out_l = [0.0_f32; FRAMES];
+    let mut out_r = [0.0_f32; FRAMES];
+    let mut collector = OutEventCollector::with_capacity(64);
+
+    PROBE_METRICS.reset();
+    PROBE_METRICS
+        .emit_mode
+        .store(EMIT_MODE_MIXED_OUT_OF_ORDER_PAIR, Ordering::Relaxed);
+
+    let mut inst = RawClapInstance::create();
+    let gain_id = inst.param_id("Gain");
+    inst.activate_and_start(FRAMES as u32);
+
+    // Split the 64-frame buffer into two 32-sample sub-blocks: [0..32) and [32..64).
+    // In each sub-block, the plugin calls `send_event(t=12)` BEFORE
+    // `set_parameter_normalized(t=3)`. CLAP output MUST be sorted monotonically: [3, 12, 35, 44].
+    let events = [
+        param_value_ev(0, gain_id, 0.25),
+        param_value_ev(32, gain_id, 0.75),
+    ];
+
+    let ((), stats) = measure_allocs(|| {
+        inst.process_block(
+            &mut in_l,
+            &mut in_r,
+            &mut out_l,
+            &mut out_r,
+            &events,
+            Some(&mut collector),
+        );
+    });
+
+    assert_eq!(
+        stats,
+        AllocStats::default(),
+        "mixed out-of-order output allocated: {stats:?}"
+    );
+    assert_eq!(PROBE_METRICS.sub_blocks.load(Ordering::Relaxed), 2);
+    assert_eq!(PROBE_METRICS.own_param_accepted.load(Ordering::Relaxed), 2);
+
+    let emitted_times: Vec<u32> = collector.events.iter().map(|e| e.time).collect();
+    assert_eq!(
+        emitted_times,
+        vec![3, 12, 35, 44],
+        "mixed output timestamps must be emitted monotonically"
+    );
+    let emitted_types: Vec<u16> = collector.events.iter().map(|e| e.type_).collect();
+    assert_eq!(
+        emitted_types,
+        vec![
+            CLAP_EVENT_PARAM_VALUE,
+            CLAP_EVENT_NOTE_ON,
+            CLAP_EVENT_PARAM_VALUE,
+            CLAP_EVENT_NOTE_ON,
+        ]
+    );
+}
+
+#[test]
+fn mixed_out_of_order_10000_event_burst_zero_alloc_and_monotonic() {
+    let _lock = TEST_MUTEX.lock().expect("test lock");
+
+    const FRAMES: usize = 128;
+    const BURST: usize = 10_000;
+    let mut in_l = [0.25_f32; FRAMES];
+    let mut in_r = [-0.25_f32; FRAMES];
+    let mut out_l = [0.0_f32; FRAMES];
+    let mut out_r = [0.0_f32; FRAMES];
+    let mut collector = OutEventCollector::with_capacity(BURST + 16);
+
+    PROBE_METRICS.reset();
+    PROBE_METRICS
+        .emit_mode
+        .store(EMIT_MODE_OUT_OF_ORDER_BURST, Ordering::Relaxed);
+    PROBE_METRICS
+        .emit_output_events
+        .store(BURST, Ordering::Relaxed);
+
+    let mut inst = RawClapInstance::create();
+    inst.activate_and_start(FRAMES as u32);
+
+    let ((), stats) = measure_allocs(|| {
+        inst.process_block(
+            &mut in_l,
+            &mut in_r,
+            &mut out_l,
+            &mut out_r,
+            &[],
+            Some(&mut collector),
+        );
+    });
+
+    assert_eq!(
+        stats,
+        AllocStats::default(),
+        "10,000-event out-of-order mixed burst allocated: {stats:?}"
+    );
+    assert_eq!(collector.events.len(), BURST);
+    assert_eq!(
+        PROBE_METRICS.own_param_accepted.load(Ordering::Relaxed),
+        BURST.div_ceil(8)
+    );
+
+    let mut prev_time = 0u32;
+    for (idx, ev) in collector.events.iter().enumerate() {
+        assert!(
+            ev.time >= prev_time,
+            "event {idx} violated CLAP monotonic timestamp order: {} < {prev_time}",
+            ev.time
+        );
+        prev_time = ev.time;
+    }
+}
+
+#[test]
+fn lone_mid_block_automation_splits_at_first_event_timestamp() {
+    let _lock = TEST_MUTEX.lock().expect("test lock");
+
+    const FRAMES: usize = 64;
+    let mut in_l = [1.0_f32; FRAMES];
+    let mut in_r = [1.0_f32; FRAMES];
+    let mut out_l = [0.0_f32; FRAMES];
+    let mut out_r = [0.0_f32; FRAMES];
+    let mut collector = OutEventCollector::with_capacity(16);
+
+    PROBE_METRICS.reset();
+    let mut inst = RawClapInstance::create();
+    let gain_id = inst.param_id("Gain");
+    inst.activate_and_start(FRAMES as u32);
+
+    // Default Gain is 0.5. A lone automation event at t=16 MUST split into [0..16) at 0.5
+    // and [16..64) at 0.25.
+    let events = [param_value_ev(16, gain_id, 0.25)];
+    let ((), stats) = measure_allocs(|| {
+        inst.process_block(
+            &mut in_l,
+            &mut in_r,
+            &mut out_l,
+            &mut out_r,
+            &events,
+            Some(&mut collector),
+        );
+    });
+
+    assert_eq!(
+        stats,
+        AllocStats::default(),
+        "lone mid-block automation allocated: {stats:?}"
+    );
+    assert_eq!(PROBE_METRICS.sub_blocks.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        PROBE_METRICS.total_frames_processed.load(Ordering::Relaxed),
+        FRAMES
+    );
+    for (idx, &sample) in out_l.iter().enumerate() {
+        let expected = if idx < 16 { 0.5 } else { 0.25 };
+        assert!(
+            (sample - expected).abs() < 1e-6,
+            "sample {idx}: expected {expected}, got {sample}"
+        );
+    }
+    assert!((inst.get_value(gain_id) - 0.25).abs() < 1e-6);
+}
+
+#[test]
+fn out_of_range_split_timestamp_clamps_without_oversized_slice() {
+    let _lock = TEST_MUTEX.lock().expect("test lock");
+
+    const FRAMES: usize = 64;
+    let mut in_l = [1.0_f32; FRAMES];
+    let mut in_r = [1.0_f32; FRAMES];
+    let mut out_l = [0.0_f32; FRAMES];
+    let mut out_r = [0.0_f32; FRAMES];
+    let mut collector = OutEventCollector::with_capacity(16);
+
+    PROBE_METRICS.reset();
+    let mut inst = RawClapInstance::create();
+    let gain_id = inst.param_id("Gain");
+    inst.activate_and_start(FRAMES as u32);
+
+    // Out-of-range host timestamps (`t >= frames_count`) must clamp to the last valid sample (63)
+    // without ever constructing an oversized audio slice or looping indefinitely.
+    let events = [
+        param_value_ev(FRAMES as u32, gain_id, 0.25),
+        param_value_ev(999, gain_id, 0.75),
+        midi_cc_ev(1_000, 74, 127),
+    ];
+
+    let ((), stats) = measure_allocs(|| {
+        inst.process_block(
+            &mut in_l,
+            &mut in_r,
+            &mut out_l,
+            &mut out_r,
+            &events,
+            Some(&mut collector),
+        );
+    });
+
+    assert_eq!(
+        stats,
+        AllocStats::default(),
+        "out-of-range split timestamp allocated: {stats:?}"
+    );
+    assert_eq!(PROBE_METRICS.sub_blocks.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        PROBE_METRICS.total_frames_processed.load(Ordering::Relaxed),
+        FRAMES
+    );
+    assert!(
+        PROBE_METRICS.max_sub_block_frames.load(Ordering::Relaxed) <= FRAMES,
+        "sub-block length must never exceed frames_count"
+    );
+    assert_eq!(PROBE_METRICS.midi_cc.load(Ordering::Relaxed), 1);
+    assert_eq!(PROBE_METRICS.last_cc_timing.load(Ordering::Relaxed), 0);
+    for (idx, &sample) in out_l.iter().enumerate() {
+        let expected = if idx < FRAMES - 1 { 0.5 } else { 0.75 };
+        assert!(
+            (sample - expected).abs() < 1e-6,
+            "sample {idx}: expected {expected}, got {sample}"
+        );
+    }
+    assert!((inst.get_value(gain_id) - 0.75).abs() < 1e-6);
 }

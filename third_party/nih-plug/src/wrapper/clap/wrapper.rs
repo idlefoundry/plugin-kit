@@ -107,6 +107,12 @@ const HOST_NATIVE_WINDOW_OCCLUSION_UNRELIABLE: &CStr =
 /// more than this many parameters at a time will cause changes to get lost.
 const OUTPUT_EVENT_QUEUE_CAPACITY: usize = 2048;
 
+/// Preallocated fixed capacity for staging plugin-emitted CLAP output events per sub-block.
+/// The staging `Vec` is never allowed to grow on the audio thread: when full, it sorts in-place
+/// (zero allocations) and flushes to `clap_output_events`, advancing a monotonic timestamp floor
+/// so CLAP's non-decreasing `header.time` invariant holds across arbitrary burst sizes.
+const STAGED_OUTPUT_EVENTS_CAPACITY: usize = 1024;
+
 pub struct Wrapper<P: ClapPlugin> {
     /// A reference to this object, upgraded to an `Arc<Self>` for the GUI context.
     this: AtomicRefCell<Weak<Self>>,
@@ -141,6 +147,10 @@ pub struct Wrapper<P: ClapPlugin> {
     current_buffer_config: AtomicCell<Option<BufferConfig>>,
     /// The current audio processing mode. Set through the render extension. Defaults to realtime.
     pub current_process_mode: AtomicCell<ProcessMode>,
+    /// Preallocated fixed-capacity staging buffer for plugin-emitted note and own-parameter output
+    /// events during `process()`. Never grows on the audio thread; flushed in timestamp order at
+    /// sub-block boundaries (and mid-sub-block if saturated, under a monotonic timestamp floor).
+    staged_output_events: AtomicRefCell<Vec<StagedOutputEvent<P>>>,
     /// The last process status returned by the plugin. This is used for tail handling.
     last_process_status: AtomicCell<ProcessStatus>,
     /// The current latency in samples, as set by the plugin through the [`ProcessContext`]. Uses
@@ -313,6 +323,40 @@ pub enum OutputParamEvent {
     /// Begin an automation gesture. This must always be sent after sending one or more [`SetValue`]
     /// events.
     EndGesture { param_hash: u32 },
+}
+
+/// A plugin-emitted output event staged in a fixed-capacity buffer for in-place chronological
+/// sorting before emission to `clap_output_events`.
+pub(crate) enum StagedOutputEvent<P: ClapPlugin> {
+    /// A parameter change authored by the plugin during `process()` (`CLAP_EVENT_DONT_RECORD`).
+    OwnParam {
+        time: u32,
+        seq: u64,
+        param_hash: u32,
+        clap_plain_value: f64,
+    },
+    /// A note/MIDI/expression event emitted via `ProcessContext::send_event()`.
+    Note {
+        time: u32,
+        seq: u64,
+        event: PluginNoteEvent<P>,
+    },
+}
+
+impl<P: ClapPlugin> StagedOutputEvent<P> {
+    #[inline]
+    fn time(&self) -> u32 {
+        match self {
+            Self::OwnParam { time, .. } | Self::Note { time, .. } => *time,
+        }
+    }
+
+    #[inline]
+    fn seq(&self) -> u64 {
+        match self {
+            Self::OwnParam { seq, .. } | Self::Note { seq, .. } => *seq,
+        }
+    }
 }
 
 /// Because CLAP has this [`clap_host::request_host_callback()`] function, we don't need to use
@@ -558,6 +602,9 @@ impl<P: ClapPlugin> Wrapper<P> {
             ),
             current_buffer_config: AtomicCell::new(None),
             current_process_mode: AtomicCell::new(ProcessMode::Realtime),
+            staged_output_events: AtomicRefCell::new(Vec::with_capacity(
+                STAGED_OUTPUT_EVENTS_CAPACITY,
+            )),
             last_process_status: AtomicCell::new(ProcessStatus::Normal),
             current_latency: AtomicU32::new(0),
             // This is initialized just before calling `Plugin::initialize()` so that during the
@@ -756,12 +803,15 @@ impl<P: ClapPlugin> Wrapper<P> {
     }
 
     /// Build a zero-allocation [`WrapperProcessContext`] borrowing the host's CLAP event lists
-    /// directly for the current sub-block.
+    /// and the wrapper's fixed-capacity output staging buffer for the current sub-block.
+    #[allow(clippy::too_many_arguments)]
     fn make_process_context<'a>(
         &'a self,
         transport: Transport,
         input_events: Option<InputEventStream<'a>>,
         output_events: Option<&'a clap_output_events>,
+        next_output_seq: &'a mut u64,
+        min_output_time: &'a mut u32,
         block_start: usize,
         total_buffer_len: usize,
     ) -> WrapperProcessContext<'a, P> {
@@ -769,6 +819,9 @@ impl<P: ClapPlugin> Wrapper<P> {
             wrapper: self,
             input_events,
             output_events,
+            staged_output_events: self.staged_output_events.borrow_mut(),
+            next_output_seq,
+            min_output_time,
             block_start,
             total_buffer_len,
             transport,
@@ -777,13 +830,16 @@ impl<P: ClapPlugin> Wrapper<P> {
 
     /// The plugin's own change of a parameter during `process()`, `timing` samples into the run
     /// (PATCHES.md, change 10): set as the host's automation is set (the value, its smoother, the
-    /// editor told), and emitted directly to the host's `out_events` with `CLAP_EVENT_DONT_RECORD`
-    /// and no gesture. Streaming directly avoids intermediate heap buffers and keeps output events
-    /// strictly in the plugin's chronological emission order. Returns whether the host accepted
-    /// the event.
+    /// editor told), and staged for chronological emission to the host's `out_events` with
+    /// `CLAP_EVENT_DONT_RECORD` and no gesture. When the fixed-capacity staging buffer fills
+    /// mid-sub-block, it sorts in-place and flushes to `out_events` without reallocating.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn set_own_parameter(
         &self,
         out_events: Option<&clap_output_events>,
+        staged: &mut Vec<StagedOutputEvent<P>>,
+        next_output_seq: &mut u64,
+        min_output_time: &mut u32,
         current_sample_idx: usize,
         total_buffer_len: usize,
         param: ParamPtr,
@@ -809,30 +865,26 @@ impl<P: ClapPlugin> Wrapper<P> {
             return false;
         };
         // SAFETY: as above.
-        let value = f64::from(unsafe { param.unmodulated_normalized_value() }) * steps;
-        let event = clap_event_param_value {
-            header: clap_event_header {
-                size: mem::size_of::<clap_event_param_value>() as u32,
-                time: clamp_output_event_timing(
-                    timing.saturating_add(current_sample_idx as u32),
-                    total_buffer_len as u32,
-                ),
-                space_id: CLAP_CORE_EVENT_SPACE_ID,
-                type_: CLAP_EVENT_PARAM_VALUE,
-                flags: CLAP_EVENT_DONT_RECORD,
-            },
-            param_id: hash,
-            cookie: std::ptr::null_mut(),
-            port_index: -1,
-            note_id: -1,
-            channel: -1,
-            key: -1,
-            value,
-        };
-        // SAFETY: `out` is the host's live `clap_output_events` for this process call.
-        unsafe {
-            clap_call! { out=>try_push(out, &event.header) }
+        let clap_plain_value = f64::from(unsafe { param.unmodulated_normalized_value() }) * steps;
+        let time = clamp_output_event_timing(
+            timing.saturating_add(current_sample_idx as u32),
+            total_buffer_len as u32,
+        );
+        if staged.len() == staged.capacity() {
+            // SAFETY: `out` is the host's live `clap_output_events` for this process call.
+            unsafe {
+                self.flush_staged_output_events(out, staged, min_output_time);
+            }
         }
+        let seq = *next_output_seq;
+        *next_output_seq = seq.wrapping_add(1);
+        staged.push(StagedOutputEvent::OwnParam {
+            time,
+            seq,
+            param_hash: hash,
+            clap_plain_value,
+        });
+        true
     }
 
     /// Get a parameter's ID based on a `ParamPtr`. Used in the `GuiContext` implementation for the
@@ -1007,15 +1059,20 @@ impl<P: ClapPlugin> Wrapper<P> {
         in_: &clap_input_events,
         transport_info: &mut *const clap_event_transport,
         current_sample_idx: usize,
+        total_buffer_len: usize,
         resume_from_event_idx: usize,
         stop_predicate: impl Fn(*const clap_event_header) -> bool,
     ) -> (u32, Option<(usize, usize)>) {
-        // To achieve this, we'll always read one event ahead
         let num_events = clap_call! { in_=>size(in_) };
         let start_idx = resume_from_event_idx as u32;
         if num_events == 0 || start_idx >= num_events {
             return (num_events, None);
         }
+
+        // Clamp out-of-range host timestamps (`time >= total_buffer_len`) to the last valid sample
+        // so split boundaries can never construct an audio slice past `total_buffer_len`.
+        let last_valid_sample = total_buffer_len.saturating_sub(1);
+        let clamp_time = |raw_time: u32| (raw_time as usize).min(last_valid_sample);
 
         // An event at a later sample than the run's start, followed at that same sample by one
         // the run would be split at (a parameter change, say): the run is split before this one
@@ -1027,14 +1084,10 @@ impl<P: ClapPlugin> Wrapper<P> {
         // Track the end of the last same-timestamp group already proven free of split events so
         // large simultaneous bursts stay O(n) rather than O(n^2).
         let mut checked_no_split_until = start_idx;
-        let mut split_before = |idx: u32, event: *const clap_event_header| -> bool {
+        let mut split_before = |idx: u32, event_time: usize| -> bool {
             // SAFETY: the host's events, valid for this call (as everywhere here).
             unsafe {
-                if event.is_null() || idx < checked_no_split_until {
-                    return false;
-                }
-                let time = (*event).time;
-                if time <= current_sample_idx as u32 || stop_predicate(event) {
+                if idx < checked_no_split_until {
                     return false;
                 }
                 let mut group_end = idx + 1;
@@ -1044,7 +1097,7 @@ impl<P: ClapPlugin> Wrapper<P> {
                         group_end += 1;
                         continue;
                     }
-                    if (*later).time != time {
+                    if clamp_time((*later).time) != event_time {
                         break;
                     }
                     if stop_predicate(later) {
@@ -1057,35 +1110,20 @@ impl<P: ClapPlugin> Wrapper<P> {
             }
         };
 
-        let mut event: *const clap_event_header = clap_call! { in_=>get(in_, start_idx) };
-        for next_event_idx in (start_idx + 1)..num_events {
-            if split_before(next_event_idx - 1, event) {
-                let split_idx = next_event_idx - 1;
-                return (
-                    split_idx,
-                    Some(((*event).time as usize, split_idx as usize)),
-                );
+        // Check every event uniformly (including `start_idx` itself) so a lone automation or
+        // transport event at `time > current_sample_idx` splits before applying its change.
+        for event_idx in start_idx..num_events {
+            let event: *const clap_event_header = clap_call! { in_=>get(in_, event_idx) };
+            if !event.is_null() {
+                let event_time = clamp_time((*event).time);
+                if event_time > current_sample_idx
+                    && (stop_predicate(event) || split_before(event_idx, event_time))
+                {
+                    return (event_idx, Some((event_time, event_idx as usize)));
+                }
             }
             self.apply_in_event(event, Some(transport_info));
-
-            // Stop just before the next parameter change or transport information event at a sample
-            // after the current sample
-            let next_event: *const clap_event_header = clap_call! { in_=>get(in_, next_event_idx) };
-            if !next_event.is_null()
-                && (*next_event).time > current_sample_idx as u32
-                && stop_predicate(next_event)
-            {
-                return (
-                    next_event_idx,
-                    Some(((*next_event).time as usize, next_event_idx as usize)),
-                );
-            }
-
-            event = next_event;
         }
-
-        // Don't forget about the last event (none follows it at its sample)
-        self.apply_in_event(event, Some(transport_info));
 
         (num_events, None)
     }
@@ -1166,8 +1204,67 @@ impl<P: ClapPlugin> Wrapper<P> {
         }
     }
 
-    /// Translate and emit a single plugin output note/MIDI event directly into the host's
-    /// `clap_output_events` without buffering in a heap queue.
+    /// Sort and flush all staged plugin output events in-place (zero heap allocations) to the
+    /// host's `clap_output_events`, clamping each event's emitted timestamp to at least
+    /// `*min_output_time` so CLAP's non-decreasing `header.time` invariant is preserved across
+    /// sub-blocks and mid-sub-block overflow flushes.
+    ///
+    /// # Safety
+    ///
+    /// `out` must be a valid `clap_output_events` for the active `process()` call.
+    pub(crate) unsafe fn flush_staged_output_events(
+        &self,
+        out: &clap_output_events,
+        staged: &mut Vec<StagedOutputEvent<P>>,
+        min_output_time: &mut u32,
+    ) {
+        if staged.is_empty() {
+            return;
+        }
+        // `sort_unstable_by_key` sorts strictly in-place (0 heap allocations); the monotonic
+        // `seq` tie-breaker preserves exact emission order for equal timestamps.
+        staged.sort_unstable_by_key(|ev| (ev.time(), ev.seq()));
+
+        for ev in staged.drain(..) {
+            let emit_time = ev.time().max(*min_output_time);
+            match ev {
+                StagedOutputEvent::OwnParam {
+                    param_hash,
+                    clap_plain_value,
+                    ..
+                } => {
+                    *min_output_time = emit_time;
+                    let event = clap_event_param_value {
+                        header: clap_event_header {
+                            size: mem::size_of::<clap_event_param_value>() as u32,
+                            time: emit_time,
+                            space_id: CLAP_CORE_EVENT_SPACE_ID,
+                            type_: CLAP_EVENT_PARAM_VALUE,
+                            flags: CLAP_EVENT_DONT_RECORD,
+                        },
+                        param_id: param_hash,
+                        cookie: std::ptr::null_mut(),
+                        port_index: -1,
+                        note_id: -1,
+                        channel: -1,
+                        key: -1,
+                        value: clap_plain_value,
+                    };
+                    let push_successful = clap_call! { out=>try_push(out, &event.header) };
+                    nih_debug_assert!(push_successful);
+                }
+                StagedOutputEvent::Note { event, .. } => {
+                    if self.push_out_note_event(out, event, emit_time) {
+                        *min_output_time = emit_time;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Translate and emit a single plugin output note/MIDI event at `time` into the host's
+    /// `clap_output_events`. Returns `true` if the event was valid for the plugin's MIDI config
+    /// and passed to `out->try_push`.
     ///
     /// # Safety
     ///
@@ -1176,15 +1273,8 @@ impl<P: ClapPlugin> Wrapper<P> {
         &self,
         out: &clap_output_events,
         event: PluginNoteEvent<P>,
-        current_sample_idx: usize,
-        total_buffer_len: usize,
-    ) {
-        // Out of bounds events are clamped to the buffer's size
-        let time = clamp_output_event_timing(
-            event.timing().saturating_add(current_sample_idx as u32),
-            total_buffer_len as u32,
-        );
-
+        time: u32,
+    ) -> bool {
         let push_successful = match event {
             NoteEvent::NoteOn {
                 timing: _,
@@ -1492,11 +1582,12 @@ impl<P: ClapPlugin> Wrapper<P> {
                 nih_debug_assert_failure!(
                     "Invalid output event for the current MIDI_OUTPUT setting"
                 );
-                return;
+                return false;
             }
         };
 
         nih_debug_assert!(push_successful, "Could not send note event");
+        true
     }
 
     #[inline]
@@ -2164,6 +2255,12 @@ impl<P: ClapPlugin> Wrapper<P> {
             // split the buffer.
             let mut transport_info = process.transport;
 
+            // Track monotonic output sequencing and timestamp floor across sub-blocks and any
+            // mid-sub-block staging flushes.
+            let mut next_output_seq: u64 = 0;
+            let mut min_output_time: u32 = 0;
+            wrapper.staged_output_events.borrow_mut().clear();
+
             let result = loop {
                 let mut event_end_idx = event_start_idx as u32;
                 let mut next_event_start_idx = event_start_idx;
@@ -2172,6 +2269,7 @@ impl<P: ClapPlugin> Wrapper<P> {
                         &*process.in_events,
                         &mut transport_info,
                         block_start,
+                        total_buffer_len,
                         event_start_idx,
                         |next_event| {
                             if next_event.is_null() {
@@ -2219,7 +2317,8 @@ impl<P: ClapPlugin> Wrapper<P> {
                     // process all audio until the end of the buffer.
                     match split_result {
                         Some((next_param_change_sample_idx, next_param_change_event_idx)) => {
-                            block_end = next_param_change_sample_idx;
+                            block_end =
+                                next_param_change_sample_idx.clamp(block_start, total_buffer_len);
                             next_event_start_idx = next_param_change_event_idx;
                         }
                         None => {
@@ -2229,11 +2328,19 @@ impl<P: ClapPlugin> Wrapper<P> {
                     }
                 }
 
-                // Flush queued GUI parameter changes at `block_start` before `plugin.process()`
-                // streams note and plugin-authored parameter events directly to `out_events`.
+                // Flush queued GUI parameter changes at `block_start` (floored by
+                // `min_output_time`) before `plugin.process()` stages and flushes note and
+                // plugin-authored parameter events for this sub-block.
                 let out_events = (!process.out_events.is_null()).then(|| &*process.out_events);
                 if let Some(out_events) = out_events {
-                    wrapper.handle_out_events(out_events, block_start);
+                    let gui_time = clamp_output_event_timing(
+                        (block_start as u32).max(min_output_time),
+                        total_buffer_len as u32,
+                    );
+                    if !wrapper.output_parameter_events.is_empty() {
+                        wrapper.handle_out_events(out_events, gui_time as usize);
+                        min_output_time = min_output_time.max(gui_time);
+                    }
                 }
 
                 // After processing the events we now know where/if the block should be split, and
@@ -2453,12 +2560,14 @@ impl<P: ClapPlugin> Wrapper<P> {
                         next_idx: event_start_idx as u32,
                         end_idx: event_end_idx,
                         block_start,
-                        total_buffer_len,
+                        block_len,
                     });
                     let mut context = wrapper.make_process_context(
                         transport,
                         input_events,
                         out_events,
+                        &mut next_output_seq,
+                        &mut min_output_time,
                         block_start,
                         total_buffer_len,
                     );
@@ -2472,6 +2581,7 @@ impl<P: ClapPlugin> Wrapper<P> {
                 let clap_result = match result {
                     ProcessStatus::Error(err) => {
                         nih_debug_assert_failure!("Process error: {}", err);
+                        wrapper.staged_output_events.borrow_mut().clear();
 
                         return CLAP_PROCESS_ERROR;
                     }
@@ -2479,6 +2589,17 @@ impl<P: ClapPlugin> Wrapper<P> {
                     ProcessStatus::Tail(_) => CLAP_PROCESS_CONTINUE,
                     ProcessStatus::KeepAlive => CLAP_PROCESS_CONTINUE,
                 };
+
+                // Flush staged note and own-parameter events for this sub-block in monotonic
+                // timestamp order before advancing to the next sub-block.
+                if let Some(out_events) = out_events {
+                    let mut staged = wrapper.staged_output_events.borrow_mut();
+                    wrapper.flush_staged_output_events(
+                        out_events,
+                        &mut staged,
+                        &mut min_output_time,
+                    );
+                }
 
                 // If our block ends at the end of the buffer then that means there are no more
                 // unprocessed (parameter) events. If there are more events, we'll just keep going

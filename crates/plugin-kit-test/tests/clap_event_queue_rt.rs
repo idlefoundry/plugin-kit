@@ -23,15 +23,18 @@ use plugin_kit_test::clap_host::clap_sys::{
     events::{
         CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_DONT_RECORD, CLAP_EVENT_MIDI, CLAP_EVENT_NOTE_CHOKE,
         CLAP_EVENT_NOTE_END, CLAP_EVENT_NOTE_EXPRESSION, CLAP_EVENT_NOTE_OFF, CLAP_EVENT_NOTE_ON,
-        CLAP_EVENT_PARAM_MOD, CLAP_EVENT_PARAM_VALUE, CLAP_NOTE_EXPRESSION_TUNING,
-        clap_event_header, clap_event_midi, clap_event_note, clap_event_note_expression,
-        clap_event_param_mod, clap_event_param_value, clap_input_events, clap_output_events,
+        CLAP_EVENT_PARAM_MOD, CLAP_EVENT_PARAM_VALUE, CLAP_EVENT_TRANSPORT,
+        CLAP_NOTE_EXPRESSION_TUNING, CLAP_TRANSPORT_HAS_SECONDS_TIMELINE, CLAP_TRANSPORT_HAS_TEMPO,
+        CLAP_TRANSPORT_IS_PLAYING, clap_event_header, clap_event_midi, clap_event_note,
+        clap_event_note_expression, clap_event_param_mod, clap_event_param_value,
+        clap_event_transport, clap_input_events, clap_output_events,
     },
     ext::{
         params::{CLAP_EXT_PARAMS, clap_param_info, clap_plugin_params},
         thread_check::{CLAP_EXT_THREAD_CHECK, clap_host_thread_check},
     },
     factory::plugin_factory::{CLAP_PLUGIN_FACTORY_ID, clap_plugin_factory},
+    fixedpoint::CLAP_SECTIME_FACTOR,
     host::clap_host,
     plugin::clap_plugin,
     process::{CLAP_PROCESS_ERROR, clap_process},
@@ -42,7 +45,7 @@ use std::cell::Cell;
 use std::ffi::{CStr, c_char, c_void};
 use std::num::NonZeroU32;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Thread-local heap activity counters: `(allocs, reallocs, frees, bytes)`.
@@ -155,11 +158,13 @@ const POLY_MOD_CUTOFF_ID: u32 = 1;
 const EMIT_MODE_ORDERED: usize = 0;
 const EMIT_MODE_MIXED_OUT_OF_ORDER_PAIR: usize = 1;
 const EMIT_MODE_OUT_OF_ORDER_BURST: usize = 2;
+const EMIT_MODE_SAME_PARAM_DECREASING_TIME: usize = 3;
 
 struct ProbeMetrics {
     sub_blocks: AtomicUsize,
     total_frames_processed: AtomicUsize,
     max_sub_block_frames: AtomicUsize,
+    transport_pos_samples: [AtomicI64; 8],
     total_events: AtomicUsize,
     note_on: AtomicUsize,
     note_off: AtomicUsize,
@@ -188,6 +193,7 @@ impl ProbeMetrics {
             sub_blocks: AtomicUsize::new(0),
             total_frames_processed: AtomicUsize::new(0),
             max_sub_block_frames: AtomicUsize::new(0),
+            transport_pos_samples: [const { AtomicI64::new(-1) }; 8],
             total_events: AtomicUsize::new(0),
             note_on: AtomicUsize::new(0),
             note_off: AtomicUsize::new(0),
@@ -214,6 +220,9 @@ impl ProbeMetrics {
         self.sub_blocks.store(0, Ordering::Relaxed);
         self.total_frames_processed.store(0, Ordering::Relaxed);
         self.max_sub_block_frames.store(0, Ordering::Relaxed);
+        for slot in &self.transport_pos_samples {
+            slot.store(-1, Ordering::Relaxed);
+        }
         self.total_events.store(0, Ordering::Relaxed);
         self.note_on.store(0, Ordering::Relaxed);
         self.note_off.store(0, Ordering::Relaxed);
@@ -301,6 +310,12 @@ impl Plugin for EventRtPlugin {
         context: &mut impl ProcessContext<Self>,
     ) -> ProcessStatus {
         let sub_block_idx = PROBE_METRICS.sub_blocks.fetch_add(1, Ordering::Relaxed) + 1;
+        if sub_block_idx <= PROBE_METRICS.transport_pos_samples.len() {
+            PROBE_METRICS.transport_pos_samples[sub_block_idx - 1].store(
+                context.transport().pos_samples().unwrap_or(-1),
+                Ordering::Relaxed,
+            );
+        }
         let samples = buffer.samples();
         PROBE_METRICS
             .total_frames_processed
@@ -375,6 +390,21 @@ impl Plugin for EventRtPlugin {
                     velocity: 0.8,
                 });
                 if context.set_parameter_normalized(self.params.cutoff.as_ptr(), 0.4, 3) {
+                    PROBE_METRICS
+                        .own_param_accepted
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            EMIT_MODE_SAME_PARAM_DECREASING_TIME => {
+                // Write the same parameter twice with decreasing timestamps: 0.84 at t=12, then
+                // 0.92 at t=3. The host must receive 0.92 last so it matches the plugin's final
+                // stored value.
+                if context.set_parameter_normalized(self.params.cutoff.as_ptr(), 0.84, 12) {
+                    PROBE_METRICS
+                        .own_param_accepted
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                if context.set_parameter_normalized(self.params.cutoff.as_ptr(), 0.92, 3) {
                     PROBE_METRICS
                         .own_param_accepted
                         .fetch_add(1, Ordering::Relaxed);
@@ -529,6 +559,7 @@ union RawEvent {
     note: clap_event_note,
     note_expr: clap_event_note_expression,
     midi: clap_event_midi,
+    transport: clap_event_transport,
 }
 
 impl RawEvent {
@@ -635,11 +666,46 @@ fn midi_cc_ev(time: u32, cc: u8, value: u8) -> RawEvent {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+fn make_transport(time: u32, seconds: f64, tempo: f64) -> clap_event_transport {
+    clap_event_transport {
+        header: clap_event_header {
+            size: size_of::<clap_event_transport>() as u32,
+            time,
+            space_id: CLAP_CORE_EVENT_SPACE_ID,
+            type_: CLAP_EVENT_TRANSPORT,
+            flags: 0,
+        },
+        flags: CLAP_TRANSPORT_IS_PLAYING
+            | CLAP_TRANSPORT_HAS_TEMPO
+            | CLAP_TRANSPORT_HAS_SECONDS_TIMELINE,
+        song_pos_beats: 0,
+        song_pos_seconds: (seconds * CLAP_SECTIME_FACTOR as f64).round() as i64,
+        tempo,
+        tempo_inc: 0.0,
+        loop_start_beats: 0,
+        loop_end_beats: 0,
+        loop_start_seconds: 0,
+        loop_end_seconds: 0,
+        bar_start: 0,
+        bar_number: 0,
+        tsig_num: 4,
+        tsig_denom: 4,
+    }
+}
+
+fn transport_ev(time: u32, seconds: f64, tempo: f64) -> RawEvent {
+    RawEvent {
+        transport: make_transport(time, seconds, tempo),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct RecordedOutEvent {
     time: u32,
     type_: u16,
     flags: u32,
+    param_id: u32,
+    param_value: f64,
 }
 
 struct OutEventCollector {
@@ -687,10 +753,22 @@ unsafe extern "C" fn out_try_push(
     if collector.events.len() == collector.events.capacity() {
         return false;
     }
+    let (param_id, param_value) = if header.space_id == CLAP_CORE_EVENT_SPACE_ID
+        && header.type_ == CLAP_EVENT_PARAM_VALUE
+        && (header.size as usize) >= size_of::<clap_event_param_value>()
+    {
+        // SAFETY: verified event space, type, and size above.
+        let pv = unsafe { &*event.cast::<clap_event_param_value>() };
+        (pv.param_id, pv.value)
+    } else {
+        (0, f64::NAN)
+    };
     collector.events.push(RecordedOutEvent {
         time: header.time,
         type_: header.type_,
         flags: header.flags,
+        param_id,
+        param_value,
     });
     true
 }
@@ -816,6 +894,20 @@ impl RawClapInstance {
         events: &[RawEvent],
         collector: Option<&mut OutEventCollector>,
     ) {
+        self.process_block_with_transport(in_l, in_r, out_l, out_r, events, collector, None);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn process_block_with_transport(
+        &self,
+        in_l: &mut [f32],
+        in_r: &mut [f32],
+        out_l: &mut [f32],
+        out_r: &mut [f32],
+        events: &[RawEvent],
+        collector: Option<&mut OutEventCollector>,
+        transport: Option<&clap_event_transport>,
+    ) {
         let frames = in_l.len() as u32;
         let mut in_ptrs = [in_l.as_mut_ptr(), in_r.as_mut_ptr()];
         let mut out_ptrs = [out_l.as_mut_ptr(), out_r.as_mut_ptr()];
@@ -856,7 +948,7 @@ impl RawClapInstance {
         let proc_data = clap_process {
             steady_time: 0,
             frames_count: frames,
-            transport: null(),
+            transport: transport.map_or(null(), |t| &raw const *t),
             audio_inputs: &raw const audio_in,
             audio_outputs: &raw mut audio_out,
             audio_inputs_count: 1,
@@ -1268,7 +1360,8 @@ fn sample_accurate_split_large_burst_preserves_ordering_and_zero_allocs() {
 
     // Explicitly verify `split_before`: the sentinel CC1 at t=16 preceding Gain=0.50 at t=16
     // MUST arrive in sub-block 2 ([16..40)) at relative timing 0 AFTER Gain=0.50 took effect.
-    // Disabling `split_before` would deliver it in sub-block 1 at timing 16 with Gain=0.25.
+    // Disabling `split_before` would deliver it in sub-block 1 at timing 15 (after clamping to
+    // sub-block 1's last sample) with Gain=0.25.
     assert_eq!(
         PROBE_METRICS.cc1_sub_block.load(Ordering::Relaxed),
         2,
@@ -1398,6 +1491,7 @@ fn mixed_out_of_order_10000_event_burst_zero_alloc_and_monotonic() {
         .store(BURST, Ordering::Relaxed);
 
     let mut inst = RawClapInstance::create();
+    let cutoff_id = inst.param_id("Cutoff");
     inst.activate_and_start(FRAMES as u32);
 
     let ((), stats) = measure_allocs(|| {
@@ -1423,6 +1517,7 @@ fn mixed_out_of_order_10000_event_burst_zero_alloc_and_monotonic() {
     );
 
     let mut prev_time = 0u32;
+    let mut last_host_cutoff = None;
     for (idx, ev) in collector.events.iter().enumerate() {
         assert!(
             ev.time >= prev_time,
@@ -1430,7 +1525,130 @@ fn mixed_out_of_order_10000_event_burst_zero_alloc_and_monotonic() {
             ev.time
         );
         prev_time = ev.time;
+        if ev.type_ == CLAP_EVENT_PARAM_VALUE && ev.param_id == cutoff_id {
+            last_host_cutoff = Some(ev.param_value);
+        }
     }
+    let host_final = last_host_cutoff.expect("at least one Cutoff param event emitted");
+    let plugin_final = inst.get_value(cutoff_id);
+    assert!(
+        (host_final - plugin_final).abs() < 1e-6,
+        "host final Cutoff ({host_final}) diverged from plugin value ({plugin_final})"
+    );
+}
+
+#[test]
+fn same_parameter_decreasing_timestamps_preserve_host_plugin_parity() {
+    let _lock = TEST_MUTEX.lock().expect("test lock");
+
+    const FRAMES: usize = 64;
+    let mut in_l = [0.5_f32; FRAMES];
+    let mut in_r = [0.5_f32; FRAMES];
+    let mut out_l = [0.0_f32; FRAMES];
+    let mut out_r = [0.0_f32; FRAMES];
+    let mut collector = OutEventCollector::with_capacity(16);
+
+    PROBE_METRICS.reset();
+    PROBE_METRICS
+        .emit_mode
+        .store(EMIT_MODE_SAME_PARAM_DECREASING_TIME, Ordering::Relaxed);
+
+    let mut inst = RawClapInstance::create();
+    let cutoff_id = inst.param_id("Cutoff");
+    inst.activate_and_start(FRAMES as u32);
+
+    let ((), stats) = measure_allocs(|| {
+        inst.process_block(
+            &mut in_l,
+            &mut in_r,
+            &mut out_l,
+            &mut out_r,
+            &[],
+            Some(&mut collector),
+        );
+    });
+
+    assert_eq!(
+        stats,
+        AllocStats::default(),
+        "same-param decreasing timestamp write allocated: {stats:?}"
+    );
+    assert_eq!(PROBE_METRICS.own_param_accepted.load(Ordering::Relaxed), 2);
+    assert_eq!(collector.events.len(), 2);
+    assert_eq!(collector.events[0].type_, CLAP_EVENT_PARAM_VALUE);
+    assert_eq!(collector.events[1].type_, CLAP_EVENT_PARAM_VALUE);
+    assert!(
+        collector.events[1].time >= collector.events[0].time,
+        "emitted timestamps must be non-decreasing"
+    );
+
+    let host_final = collector.events[1].param_value;
+    let plugin_final = inst.get_value(cutoff_id);
+    assert!(
+        (plugin_final - 0.92).abs() < 1e-6,
+        "expected plugin Cutoff 0.92, got {plugin_final}"
+    );
+    assert!(
+        (host_final - plugin_final).abs() < 1e-6,
+        "host final Cutoff ({host_final}) must match plugin value ({plugin_final})"
+    );
+}
+
+#[test]
+fn mid_block_transport_event_offsets_subsequent_sub_blocks_from_event_time() {
+    let _lock = TEST_MUTEX.lock().expect("test lock");
+
+    const FRAMES: usize = 64;
+    let mut in_l = [1.0_f32; FRAMES];
+    let mut in_r = [1.0_f32; FRAMES];
+    let mut out_l = [0.0_f32; FRAMES];
+    let mut out_r = [0.0_f32; FRAMES];
+    let mut collector = OutEventCollector::with_capacity(16);
+
+    PROBE_METRICS.reset();
+    let mut inst = RawClapInstance::create();
+    let gain_id = inst.param_id("Gain");
+    inst.activate_and_start(FRAMES as u32);
+
+    // 48 kHz, 64 frames:
+    // - Sub-block 1 [0..16): process.transport at 0.0s -> pos_samples == 0
+    // - Sub-block 2 [16..32): CLAP_EVENT_TRANSPORT at frame 16 reporting 1.0s -> pos_samples == 48_000
+    // - Sub-block 3 [32..64): Gain split at frame 32 -> 16 samples past the frame-16 transport
+    //   event -> pos_samples == 48_016 (not 48_032!)
+    let initial_transport = make_transport(0, 0.0, 120.0);
+    let events = [
+        transport_ev(16, 1.0, 120.0),
+        param_value_ev(32, gain_id, 0.75),
+    ];
+
+    let ((), stats) = measure_allocs(|| {
+        inst.process_block_with_transport(
+            &mut in_l,
+            &mut in_r,
+            &mut out_l,
+            &mut out_r,
+            &events,
+            Some(&mut collector),
+            Some(&initial_transport),
+        );
+    });
+
+    assert_eq!(
+        stats,
+        AllocStats::default(),
+        "mid-block transport split allocated: {stats:?}"
+    );
+    assert_eq!(PROBE_METRICS.sub_blocks.load(Ordering::Relaxed), 3);
+    let observed = [
+        PROBE_METRICS.transport_pos_samples[0].load(Ordering::Relaxed),
+        PROBE_METRICS.transport_pos_samples[1].load(Ordering::Relaxed),
+        PROBE_METRICS.transport_pos_samples[2].load(Ordering::Relaxed),
+    ];
+    assert_eq!(
+        observed,
+        [0, 48_000, 48_016],
+        "transport pos_samples must advance from the latest transport event's sample offset"
+    );
 }
 
 #[test]

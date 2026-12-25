@@ -101,7 +101,7 @@ host, the editor and the saved state would not see:
     - **CLAP:** a `CLAP_EVENT_PARAM_VALUE` output event at the change's time, flagged
       `CLAP_EVENT_DONT_RECORD`, no gesture: `clap/ext/params.h`'s "Turning a knob via plugin's
       internal MIDI mapping", where recording both the MIDI and the parameter would conflict
-      (`src/wrapper/clap/context.rs`; `Wrapper::set_own_parameter` and `handle_out_events` in
+      (`src/wrapper/clap/context.rs`; `Wrapper::set_own_parameter` and `flush_staged_output_events` in
       `src/wrapper/clap/wrapper.rs`, after the editor's changes, in time order). Nothing more:
       Bitwig Studio 5.2.7 does not apply such an event to its own display (without the flag it
       did, and made an undo step of each), but a values rescan after each block was not the
@@ -393,7 +393,13 @@ Then update the commit above, and `nih_plug_xtask`'s `rev` in each plug-in's wor
       immediately mid-sub-block if capacity is reached — staged events are sorted strictly in-place
       (`sort_unstable_by_key` on `(time, seq)`) and flushed to `clap_output_events` under a
       monotonic `min_output_time` floor so CLAP's non-decreasing `header.time` invariant holds
-      even for out-of-order mixed events or bursts exceeding 1,024 events.
+      even for out-of-order mixed events or bursts exceeding 1,024 events. Repeated writes to the
+      same parameter during a cycle also floor their staged timestamp to the parameter's previous
+      staged timestamp so sorting never reorders same-parameter updates and the host always
+      converges to the plugin's final stored value.
+    - Mid-block `CLAP_EVENT_TRANSPORT` updates record their sample position so subsequent
+      sub-blocks advance `Transport` beat/second positions from the latest transport event's
+      timestamp rather than frame 0.
     - `pending_state_updates` guards the zero-capacity GUI state-restore channel check at the end
       of `process()` so the hot path avoids touching `crossbeam-channel` when no state restore is
       pending.

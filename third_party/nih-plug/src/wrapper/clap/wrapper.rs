@@ -866,7 +866,7 @@ impl<P: ClapPlugin> Wrapper<P> {
         };
         // SAFETY: as above.
         let clap_plain_value = f64::from(unsafe { param.unmodulated_normalized_value() }) * steps;
-        let time = clamp_output_event_timing(
+        let mut time = clamp_output_event_timing(
             timing.saturating_add(current_sample_idx as u32),
             total_buffer_len as u32,
         );
@@ -874,6 +874,26 @@ impl<P: ClapPlugin> Wrapper<P> {
             // SAFETY: `out` is the host's live `clap_output_events` for this process call.
             unsafe {
                 self.flush_staged_output_events(out, staged, min_output_time);
+            }
+        }
+        // Preserve per-parameter write order: floor `time` to `*min_output_time` (covering any
+        // earlier flushed batch) and to the most recent staged write for the same `param_hash`.
+        // Because prior writes for `hash` are already non-decreasing in `time`, the latest match
+        // in reverse order carries the maximum staged timestamp for `hash`, ensuring sorting by
+        // `(time, seq)` never reorders two writes to the same parameter and the host always
+        // converges to the plugin's final stored value.
+        time = time.max(*min_output_time);
+        for existing in staged.iter().rev() {
+            if let StagedOutputEvent::OwnParam {
+                time: prev_time,
+                param_hash,
+                ..
+            } = existing
+            {
+                if *param_hash == hash {
+                    time = time.max(*prev_time);
+                    break;
+                }
             }
         }
         let seq = *next_output_seq;
@@ -1057,7 +1077,7 @@ impl<P: ClapPlugin> Wrapper<P> {
     pub unsafe fn handle_in_events_until(
         &self,
         in_: &clap_input_events,
-        transport_info: &mut *const clap_event_transport,
+        transport_info: &mut (*const clap_event_transport, usize),
         current_sample_idx: usize,
         total_buffer_len: usize,
         resume_from_event_idx: usize,
@@ -1122,7 +1142,7 @@ impl<P: ClapPlugin> Wrapper<P> {
                     return (event_idx, Some((event_time, event_idx as usize)));
                 }
             }
-            self.apply_in_event(event, Some(transport_info));
+            self.apply_in_event(event, Some((transport_info, last_valid_sample)));
         }
 
         (num_events, None)
@@ -1630,7 +1650,7 @@ impl<P: ClapPlugin> Wrapper<P> {
     unsafe fn apply_in_event(
         &self,
         event: *const clap_event_header,
-        transport_info: Option<&mut *const clap_event_transport>,
+        transport_info: Option<(&mut (*const clap_event_transport, usize), usize)>,
     ) {
         if event.is_null() {
             return;
@@ -1674,8 +1694,8 @@ impl<P: ClapPlugin> Wrapper<P> {
             }
             (CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_TRANSPORT) => {
                 let event = &*(event as *const clap_event_transport);
-                if let Some(transport_info) = transport_info {
-                    *transport_info = event;
+                if let Some((transport_info, last_valid_sample)) = transport_info {
+                    *transport_info = (event, (raw_event.time as usize).min(last_valid_sample));
                 }
             }
             (
@@ -2252,8 +2272,9 @@ impl<P: ClapPlugin> Wrapper<P> {
             let mut event_start_idx = 0;
 
             // The host may send new transport information as an event. In that case we'll also
-            // split the buffer.
-            let mut transport_info = process.transport;
+            // split the buffer and record the event's sample offset so subsequent sub-blocks
+            // advance transport time relative to the latest transport event rather than frame 0.
+            let mut transport_info = (process.transport, 0usize);
 
             // Track monotonic output sequencing and timestamp floor across sub-blocks and any
             // mid-sub-block staging flushes.
@@ -2463,8 +2484,10 @@ impl<P: ClapPlugin> Wrapper<P> {
                     .expect("Process call without prior initialization call")
                     .sample_rate;
                 let mut transport = Transport::new(sample_rate);
-                if !transport_info.is_null() {
-                    let context = &*transport_info;
+                let (transport_ptr, transport_sample_idx) = transport_info;
+                if !transport_ptr.is_null() {
+                    let context = &*transport_ptr;
+                    let transport_sample_offset = block_start.saturating_sub(transport_sample_idx);
 
                     transport.playing = context.flags & CLAP_TRANSPORT_IS_PLAYING != 0;
                     transport.recording = context.flags & CLAP_TRANSPORT_IS_RECORDING != 0;
@@ -2480,16 +2503,14 @@ impl<P: ClapPlugin> Wrapper<P> {
                     if context.flags & CLAP_TRANSPORT_HAS_BEATS_TIMELINE != 0 {
                         let beats = context.song_pos_beats as f64 / CLAP_BEATTIME_FACTOR as f64;
 
-                        // This is a bit messy, but we'll try to compensate for the block splitting.
-                        // We can't use the functions on the transport information object for this
-                        // because we don't have any sample information.
-                        if P::SAMPLE_ACCURATE_AUTOMATION
-                            && block_start > 0
+                        // Compensate for block splitting relative to the sample where the active
+                        // transport snapshot took effect.
+                        if transport_sample_offset > 0
                             && (context.flags & CLAP_TRANSPORT_HAS_TEMPO != 0)
                         {
                             transport.pos_beats = Some(
                                 beats
-                                    + (block_start as f64 / sample_rate as f64 / 60.0
+                                    + (transport_sample_offset as f64 / sample_rate as f64 / 60.0
                                         * context.tempo),
                             );
                         } else {
@@ -2499,19 +2520,17 @@ impl<P: ClapPlugin> Wrapper<P> {
                     if context.flags & CLAP_TRANSPORT_HAS_SECONDS_TIMELINE != 0 {
                         let seconds = context.song_pos_seconds as f64 / CLAP_SECTIME_FACTOR as f64;
 
-                        // Same here
-                        if P::SAMPLE_ACCURATE_AUTOMATION
-                            && block_start > 0
-                            && (context.flags & CLAP_TRANSPORT_HAS_TEMPO != 0)
-                        {
-                            transport.pos_seconds =
-                                Some(seconds + (block_start as f64 / sample_rate as f64));
+                        // Same here, offset from the latest transport event's sample position.
+                        if transport_sample_offset > 0 {
+                            transport.pos_seconds = Some(
+                                seconds + (transport_sample_offset as f64 / sample_rate as f64),
+                            );
                         } else {
                             transport.pos_seconds = Some(seconds);
                         }
                     }
                     // TODO: CLAP does not mention whether this is behind a flag or not
-                    if P::SAMPLE_ACCURATE_AUTOMATION && block_start > 0 {
+                    if transport_sample_offset > 0 {
                         transport.bar_start_pos_beats = match transport.bar_start_pos_beats() {
                             Some(updated) => Some(updated),
                             None => Some(context.bar_start as f64 / CLAP_BEATTIME_FACTOR as f64),

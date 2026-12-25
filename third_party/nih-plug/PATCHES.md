@@ -366,3 +366,26 @@ Then update the commit above, and `nih_plug_xtask`'s `rev` in each plug-in's wor
     Covered by unit tests in `src/params/range.rs`, `src/params/float.rs`, and
     `src/context/gui.rs`, and by the in-process CLAP integration and zero-allocation regression
     tests in `crates/plugin-kit-test/tests/clap_nonfinite.rs`.
+
+27. **CLAP event I/O streams directly from/to the host's event lists with zero RT allocations.**
+    Previously `Wrapper::new` allocated `VecDeque::with_capacity(512)` for both `input_events`
+    and `output_events`, and `handle_in_event` / `WrapperProcessContext::send_event` pushed
+    unboundedly, triggering real-time heap reallocations as soon as a block exceeded 512 MIDI,
+    note, expression, or polyphonic modulation events (and even during `clap_plugin_params::flush`
+    where buffered note events were never read).
+    - `WrapperProcessContext` (`src/wrapper/clap/context.rs`) now borrows the host's
+      `clap_input_events` over each sub-block's `[event_start_idx, event_end_idx)` range and
+      decodes note, MIDI, note-expression, poly-modulation, and mono-automation events lazily in
+      `next_event()`. No input events are buffered or dropped for any burst size.
+    - `handle_in_events_until` (`src/wrapper/clap/wrapper.rs`) caches the end of each verified
+      same-timestamp group so `split_before` remains O(n) under large simultaneous bursts, and
+      `ext_params_flush` applies parameter updates without spooling note events.
+    - Queued GUI parameter edits (`output_parameter_events`) flush at `block_start` before
+      `Plugin::process()`, and `send_event()` and `set_parameter_normalized()` stream directly to
+      the host's `clap_output_events`, eliminating both `output_events` and `own_param_changes`
+      heap queues while preserving monotonic output timestamps.
+    - `pending_state_updates` guards the zero-capacity GUI state-restore channel check at the end
+      of `process()` so the hot path avoids touching `crossbeam-channel` when no state restore is
+      pending.
+    Covered by the counting-allocator regression tests in
+    `crates/plugin-kit-test/tests/clap_event_queue_rt.rs`.

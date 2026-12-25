@@ -301,10 +301,29 @@ impl SpriteCell {
                 let (iy, jy, fy) = taps(v, max_iy);
                 let r0 = &self.pixels[iy * cw..(iy + 1) * cw];
                 let r1 = &self.pixels[jy * cw..(jy + 1) * cw];
-                for px in out {
-                    let (ix, jx, fx) = taps(u, max_ix);
-                    u += du;
-                    stamp_px(px, r0[ix], r0[jx], r1[ix], r1[jx], fx, fy);
+                // Pixel-aligned 1:1 unrotated fast path: every tap lands on exact texels
+                // with zero bilinear interpolation (`fx == 0 && fy == 0`).
+                if du == ONE && fy == 0 && (u & (ONE - 1)) == 0 {
+                    let i0 = u >> FRAC_BITS;
+                    let i_last = i0 + (out.len() as i64 - 1);
+                    if i0 >= 0 && i_last <= max_ix as i64 {
+                        let src = &r0[i0 as usize..i0 as usize + out.len()];
+                        stamp_row_1to1_opaque_dst(out, src);
+                        continue;
+                    }
+                }
+                if fy == 0 {
+                    for px in out {
+                        let (ix, jx, fx) = taps(u, max_ix);
+                        u += du;
+                        stamp_px_h(px, r0[ix], r0[jx], fx);
+                    }
+                } else {
+                    for px in out {
+                        let (ix, jx, fx) = taps(u, max_ix);
+                        u += du;
+                        stamp_px(px, r0[ix], r0[jx], r1[ix], r1[jx], fx, fy);
+                    }
                 }
             } else {
                 for px in out {
@@ -329,13 +348,104 @@ impl SpriteCell {
     }
 }
 
+/// Horizontal-only bilinear stamp (`fy == 0`) onto an opaque destination pixel.
+#[inline(always)]
+fn stamp_px_h(px: &mut [u8; 4], w00: u32, w10: u32, fx: u64) {
+    if (w00 | w10) == 0 {
+        return;
+    }
+    let fg = if fx == 0 {
+        lanes_u32(w00)
+    } else {
+        ((lanes_u32(w00) * (256 - fx) + lanes_u32(w10) * fx + ROUND) >> 8) & LANES
+    };
+    let al = fg >> 48;
+    if al == 0 {
+        return;
+    }
+    let rgb = if al == 255 {
+        fg
+    } else {
+        let t = lanes_u32(u32::from_le_bytes(*px)) * (255 - al) + ROUND;
+        fg + (((t + ((t >> 8) & LANES)) >> 8) & LANES)
+    };
+    *px = ((rgb | (rgb >> 24)) as u32 | 0xff00_0000).to_le_bytes();
+}
+
+/// Exact 1:1 unrotated pixel-aligned stamp onto an opaque destination row, matching
+/// `stamp_px(..., fx=0, fy=0)` bit-for-bit with 16-pixel transparent-skip / opaque-copy
+/// and 4-pixel SWAR SIMD blending.
+#[inline]
+fn stamp_row_1to1_opaque_dst(dst: &mut [[u8; 4]], src: &[u32]) {
+    #[inline(always)]
+    fn blend_one(px: &mut [u8; 4], sw: u32) {
+        let alpha = sw >> 24;
+        if alpha == 0 {
+            return;
+        }
+        if alpha == 255 {
+            *px = sw.to_le_bytes();
+            return;
+        }
+        const L32: u32 = 0x00ff_00ff;
+        let dw = u32::from_le_bytes(*px);
+        let keep = 255 - alpha;
+        let retained = |lanes: u32| {
+            let t = lanes * keep + 0x0080_0080;
+            ((t + ((t >> 8) & L32)) >> 8) & L32
+        };
+        let rb = ((sw & L32) + retained(dw & L32)) & L32;
+        let g = ((((sw >> 8) & 0xff) + (retained((dw >> 8) & 0xff) & 0xff)) & 0xff) << 8;
+        *px = (rb | g | 0xff00_0000).to_le_bytes();
+    }
+
+    let (d_blocks, d_rest) = dst.as_chunks_mut::<16>();
+    let (s_blocks, s_rest) = src.as_chunks::<16>();
+    for (db, sb) in d_blocks.iter_mut().zip(s_blocks) {
+        let mut any = 0u32;
+        let mut all = u32::MAX;
+        for &w in sb {
+            any |= w;
+            all &= w;
+        }
+        if any & 0xff00_0000 == 0 {
+            continue;
+        }
+        if all & 0xff00_0000 == 0xff00_0000 {
+            for (d, &w) in db.iter_mut().zip(sb) {
+                *d = w.to_le_bytes();
+            }
+            continue;
+        }
+        for (d, &w) in db.iter_mut().zip(sb) {
+            blend_one(d, w);
+        }
+    }
+    for (d, &w) in d_rest.iter_mut().zip(s_rest) {
+        blend_one(d, w);
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct CompactRun {
     y: i32,
     left: i32,
     offset: usize,
     len: u32,
-    opaque: bool,
+    /// Offset from `left` to the longest contiguous opaque span within this run.
+    /// `u16::MAX` is a sentinel meaning the entire run is opaque (even when `len > u16::MAX`).
+    opaque_off: u16,
+    /// Length of the longest contiguous opaque span (`0` when no opaque interior exists).
+    opaque_len: u16,
+}
+
+impl CompactRun {
+    const ALL_OPAQUE_SENTINEL: u16 = u16::MAX;
+
+    #[inline(always)]
+    const fn is_all_opaque(self) -> bool {
+        self.opaque_off == Self::ALL_OPAQUE_SENTINEL
+    }
 }
 
 /// An L1-hot compacted run-length-encoded premultiplied pixel layer storing only
@@ -367,11 +477,28 @@ impl CompactLayer {
                     continue;
                 }
                 let start = x;
-                let mut all_opaque = row[x][3] == 255;
-                x += 1;
+                let (mut best_lo, mut best_hi) = (start, start);
+                let mut cur_lo: Option<usize> = None;
+                let mut all_opaque = true;
                 while x < w && row[x][3] != 0 {
-                    all_opaque &= row[x][3] == 255;
+                    if row[x][3] == 255 {
+                        cur_lo.get_or_insert(x);
+                    } else {
+                        all_opaque = false;
+                        if let Some(lo) = cur_lo.take()
+                            && x - lo > best_hi - best_lo
+                        {
+                            best_lo = lo;
+                            best_hi = x;
+                        }
+                    }
                     x += 1;
+                }
+                if let Some(lo) = cur_lo
+                    && x - lo > best_hi - best_lo
+                {
+                    best_lo = lo;
+                    best_hi = x;
                 }
                 let yi = y as i32;
                 let left = start as i32;
@@ -380,12 +507,24 @@ impl CompactLayer {
                 min_y = min_y.min(yi);
                 max_x = max_x.max(right);
                 max_y = max_y.max(yi + 1);
+                let (opaque_off, opaque_len) = if all_opaque {
+                    (CompactRun::ALL_OPAQUE_SENTINEL, 0)
+                } else {
+                    let off = best_lo - start;
+                    let len = best_hi - best_lo;
+                    if len > 0 && off < usize::from(u16::MAX) && len <= usize::from(u16::MAX) {
+                        (off as u16, len as u16)
+                    } else {
+                        (0, 0)
+                    }
+                };
                 runs.push(CompactRun {
                     y: yi,
                     left,
                     offset: pixels.len(),
                     len: (x - start) as u32,
-                    opaque: all_opaque,
+                    opaque_off,
+                    opaque_len,
                 });
                 pixels.extend_from_slice(&row[start..x]);
             }
@@ -416,6 +555,45 @@ impl CompactLayer {
         self.pixels.len()
     }
 
+    #[inline(always)]
+    fn draw_run_span(
+        &self,
+        run: &CompactRun,
+        run_left: i64,
+        left: i64,
+        right: i64,
+        dst_pixels: &mut [[u8; 4]],
+        dst_row_off: usize,
+    ) {
+        let n = (right - left) as usize;
+        let si = run.offset + (left - run_left) as usize;
+        let di = dst_row_off + left as usize;
+        let src = &self.pixels[si..si + n];
+        let out = &mut dst_pixels[di..di + n];
+        if run.is_all_opaque() {
+            out.copy_from_slice(src);
+            return;
+        }
+        if run.opaque_len != 0 {
+            let op_lo = (run_left + i64::from(run.opaque_off)).clamp(left, right);
+            let op_hi = (run_left + i64::from(run.opaque_off) + i64::from(run.opaque_len))
+                .clamp(left, right);
+            if op_hi > op_lo {
+                let pre = (op_lo - left) as usize;
+                let op_end = (op_hi - left) as usize;
+                if pre > 0 {
+                    blend_compact_row(&mut out[..pre], &src[..pre]);
+                }
+                out[pre..op_end].copy_from_slice(&src[pre..op_end]);
+                if op_end < n {
+                    blend_compact_row(&mut out[op_end..], &src[op_end..]);
+                }
+                return;
+            }
+        }
+        blend_compact_row(out, src);
+    }
+
     /// Premultiplied source-over (rounded division by 255) onto `dst` at `at`, clipped to
     /// `clip`, with zero heap allocations.
     pub fn over(&self, dst: &mut Pixmap, at: (i32, i32), clip: Rect) {
@@ -438,29 +616,22 @@ impl CompactLayer {
         let first = self.runs.partition_point(|run| i64::from(run.y) < top);
         let dst_w = dst.width() as usize;
         let dst_pixels = dst.data_mut().as_chunks_mut::<4>().0;
+        let (ax, ay) = (i64::from(at.0), i64::from(at.1));
+        let (rl, rr, rb) = (i64::from(r.left), i64::from(r.right), i64::from(r.bottom));
 
         for run in &self.runs[first..] {
-            let y = i64::from(run.y) + i64::from(at.1);
-            if y >= i64::from(r.bottom) {
+            let y = i64::from(run.y) + ay;
+            if y >= rb {
                 break;
             }
-            let run_left = i64::from(run.left) + i64::from(at.0);
+            let run_left = i64::from(run.left) + ax;
             let run_right = run_left + i64::from(run.len);
-            let left = run_left.max(i64::from(r.left));
-            let right = run_right.min(i64::from(r.right));
+            let left = run_left.max(rl);
+            let right = run_right.min(rr);
             if right <= left {
                 continue;
             }
-            let n = (right - left) as usize;
-            let si = run.offset + (left - run_left) as usize;
-            let di = y as usize * dst_w + left as usize;
-            let src = &self.pixels[si..si + n];
-            let out = &mut dst_pixels[di..di + n];
-            if run.opaque {
-                out.copy_from_slice(src);
-            } else {
-                blend_compact_row(out, src);
-            }
+            self.draw_run_span(run, run_left, left, right, dst_pixels, y as usize * dst_w);
         }
     }
 
@@ -505,31 +676,94 @@ impl CompactLayer {
         let first = self.runs.partition_point(|run| i64::from(run.y) < top);
         let dst_w = dst.width() as usize;
         let dst_pixels = dst.data_mut().as_chunks_mut::<4>().0;
-        let mut ivs = [(0i32, 0i32); 64];
+        let (ax, ay) = (i64::from(at.0), i64::from(at.1));
+        let y1_64 = i64::from(y1);
+
+        // Cache the merged, sorted, disjoint active x-intervals once per distinct scanline `y`
+        // so multiple runs on the same row intersect via a single O(1)-amortized two-pointer
+        // walk instead of rescanning and re-sorting all clips on every run.
+        let mut cached_y = i32::MIN;
+        let mut row_ivs = [(0i32, 0i32); 64];
+        let mut n_row_ivs = 0usize;
+        let mut row_overflow = false;
+        let mut iv_cursor = 0usize;
 
         for run in &self.runs[first..] {
-            let y64 = i64::from(run.y) + i64::from(at.1);
-            if y64 >= i64::from(y1) {
+            let y64 = i64::from(run.y) + ay;
+            if y64 >= y1_64 {
                 break;
             }
             let y = y64 as i32;
-            let run_left = i64::from(run.left) + i64::from(at.0);
-            let run_right = run_left + i64::from(run.len);
-            let mut draw = |x: i32, end: i32| {
-                let n = (end - x) as usize;
-                let si = run.offset + (i64::from(x) - run_left) as usize;
-                let di = y as usize * dst_w + x as usize;
-                let src = &self.pixels[si..si + n];
-                let out = &mut dst_pixels[di..di + n];
-                if run.opaque {
-                    out.copy_from_slice(src);
+            if y != cached_y {
+                cached_y = y;
+                n_row_ivs = 0;
+                row_overflow = false;
+                iv_cursor = 0;
+                if nc <= clips.len() {
+                    for c in &clips[..nc] {
+                        if c.top <= y && y < c.bottom {
+                            row_ivs[n_row_ivs] = (c.left, c.right);
+                            n_row_ivs += 1;
+                        }
+                    }
+                    if n_row_ivs > 1 {
+                        row_ivs[..n_row_ivs].sort_unstable();
+                        let mut m = 0usize;
+                        for k in 1..n_row_ivs {
+                            let (s, e) = row_ivs[k];
+                            if s <= row_ivs[m].1 {
+                                row_ivs[m].1 = row_ivs[m].1.max(e);
+                            } else {
+                                m += 1;
+                                row_ivs[m] = (s, e);
+                            }
+                        }
+                        n_row_ivs = m + 1;
+                    }
                 } else {
-                    blend_compact_row(out, src);
+                    // For >64 damage rects, eagerly merge touching/overlapping x-intervals
+                    // on scanline `y` into the 64-slot stack buffer. Only a scanline with
+                    // >64 truly disjoint intervals falls back to direct streaming.
+                    for r in damage.rects() {
+                        if r.top <= y && y < r.bottom {
+                            let mut lo = r.left.max(frame_box.left);
+                            let mut hi = r.right.min(frame_box.right);
+                            if lo >= hi {
+                                continue;
+                            }
+                            let mut i = 0usize;
+                            while i < n_row_ivs {
+                                let (a, b) = row_ivs[i];
+                                if a <= hi && lo <= b {
+                                    lo = lo.min(a);
+                                    hi = hi.max(b);
+                                    n_row_ivs -= 1;
+                                    row_ivs[i] = row_ivs[n_row_ivs];
+                                    i = 0;
+                                } else {
+                                    i += 1;
+                                }
+                            }
+                            if n_row_ivs < row_ivs.len() {
+                                row_ivs[n_row_ivs] = (lo, hi);
+                                n_row_ivs += 1;
+                            } else {
+                                row_overflow = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !row_overflow && n_row_ivs > 1 {
+                        row_ivs[..n_row_ivs].sort_unstable();
+                    }
                 }
-            };
-            if nc > clips.len() {
-                // Find the next covered interval directly. Advance past every
-                // blended pixel even when the rectangles overlap or are unsorted.
+            }
+
+            let run_left = i64::from(run.left) + ax;
+            let run_right = run_left + i64::from(run.len);
+            let dst_row_off = y as usize * dst_w;
+
+            if row_overflow {
                 let mut x = run_left.max(i64::from(frame_box.left)) as i32;
                 let end = run_right.min(i64::from(frame_box.right)) as i32;
                 while x < end {
@@ -542,35 +776,61 @@ impl CompactLayer {
                         break;
                     };
                     let right = r.right.min(end);
-                    draw(x.max(r.left), right);
+                    let left = x.max(r.left);
+                    if left < right {
+                        self.draw_run_span(
+                            run,
+                            run_left,
+                            i64::from(left),
+                            i64::from(right),
+                            dst_pixels,
+                            dst_row_off,
+                        );
+                    }
                     x = right;
                 }
                 continue;
             }
-            let mut ni = 0usize;
-            for c in &clips[..nc] {
-                if c.top <= y && y < c.bottom {
-                    let lo = run_left.max(i64::from(c.left));
-                    let hi = run_right.min(i64::from(c.right));
-                    if lo < hi {
-                        ivs[ni] = (lo as i32, hi as i32);
-                        ni += 1;
-                    }
-                }
+
+            while iv_cursor < n_row_ivs && i64::from(row_ivs[iv_cursor].1) <= run_left {
+                iv_cursor += 1;
             }
-            if ni > 1 {
-                ivs[..ni].sort_unstable();
-            }
-            let mut until = i32::MIN;
-            for &(s, e) in &ivs[..ni] {
-                let x = until.max(s);
-                if x < e {
-                    draw(x, e);
-                    until = e;
+            let mut k = iv_cursor;
+            while k < n_row_ivs {
+                let (s, e) = row_ivs[k];
+                let s64 = i64::from(s);
+                if s64 >= run_right {
+                    break;
                 }
+                let e64 = i64::from(e);
+                let left = run_left.max(s64);
+                let right = run_right.min(e64);
+                if left < right {
+                    self.draw_run_span(run, run_left, left, right, dst_pixels, dst_row_off);
+                }
+                if e64 <= run_right {
+                    iv_cursor = k + 1;
+                }
+                k += 1;
             }
         }
     }
+}
+
+/// Source-over of one non-transparent premultiplied pixel (`s[3] > 0`) with rounded
+/// division by 255, matching [`compose::blend_pixel`] without the zero-alpha branch.
+#[inline(always)]
+fn blend_nonzero_pixel(d: [u8; 4], s: [u8; 4]) -> [u8; 4] {
+    const LANES: u32 = 0x00ff_00ff;
+    let (dw, sw) = (u32::from_le_bytes(d), u32::from_le_bytes(s));
+    let keep = 255 - (sw >> 24);
+    let retained = |lanes: u32| {
+        let t = lanes * keep + 0x0080_0080;
+        ((t + ((t >> 8) & LANES)) >> 8) & LANES
+    };
+    let rb = ((sw & LANES) + retained(dw & LANES)) & LANES;
+    let ga = (((sw >> 8) & LANES) + retained((dw >> 8) & LANES)) & LANES;
+    (rb | (ga << 8)).to_le_bytes()
 }
 
 #[inline]
@@ -585,10 +845,10 @@ fn blend_compact_row(dst: &mut [[u8; 4]], src: &[[u8; 4]]) {
             continue;
         }
         for (dp, sp) in d.iter_mut().zip(s) {
-            *dp = compose::blend_pixel(*dp, *sp);
+            *dp = blend_nonzero_pixel(*dp, *sp);
         }
     }
     for (dp, sp) in dst_rest.iter_mut().zip(src_rest) {
-        *dp = compose::blend_pixel(*dp, *sp);
+        *dp = blend_nonzero_pixel(*dp, *sp);
     }
 }

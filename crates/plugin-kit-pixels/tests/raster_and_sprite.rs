@@ -1114,3 +1114,156 @@ fn single_texel_axes_keep_their_footprint_and_interpolate_along_the_strip() {
         }
     }
 }
+
+#[test]
+fn compact_layer_opaque_core_and_scanline_interval_cache_match_dense_over() {
+    let mut rng = Rng(0x4142_4344);
+    // Build a layer with translucent AA rims framing long opaque interiors on every row.
+    let mut src = Pixmap::new(160, 48).expect("source");
+    for y in 0..48usize {
+        for x in 8..152usize {
+            let i = (y * 160 + x) * 4;
+            let a = if !(12..148).contains(&x) || !(3..45).contains(&y) {
+                (20 + (rng.next() % 200)) as u8
+            } else {
+                255
+            };
+            let r = ((rng.next() % (u32::from(a) + 1)) & 255) as u8;
+            let g = ((rng.next() % (u32::from(a) + 1)) & 255) as u8;
+            let b = ((rng.next() % (u32::from(a) + 1)) & 255) as u8;
+            src.data_mut()[i..i + 4].copy_from_slice(&[r, g, b, a]);
+        }
+    }
+    let layer = CompactLayer::new(&src);
+    let base = rng.picture(180, 64);
+
+    // Clip across left AA edge, opaque core, right AA edge, and full bounds.
+    for clip in [
+        Rect::new(0, 0, 180, 64),
+        Rect::new(10, 2, 24, 50),
+        Rect::new(30, 10, 140, 40),
+        Rect::new(145, 5, 175, 55),
+        Rect::new(15, 0, 160, 64),
+    ] {
+        let mut got = base.clone();
+        let mut want = base.clone();
+        layer.over(&mut got, (10, 8), clip);
+        over(&mut want, &src, (10, 8), clip);
+        assert_eq!(diff_pixels(&got, &want), 0, "clip={clip:?}");
+    }
+
+    // >64 overlapping damage rects that collapse on scanlines, plus >64 truly disjoint
+    // intervals on a single scanline to exercise `row_overflow`.
+    let mut merged_dmg = Damage::new();
+    for i in (0..80).rev() {
+        let x = 10 + (i % 20) * 8;
+        let y = 8 + (i / 20) * 12;
+        merged_dmg.add(Rect::new(x, y, x + 20, y + 18));
+    }
+    let mut disjoint_dmg = Damage::new();
+    for i in (0..72).rev() {
+        disjoint_dmg.add(Rect::new(10 + i * 2, 12, 11 + i * 2, 44));
+    }
+    for dmg in [&merged_dmg, &disjoint_dmg] {
+        let mut got = base.clone();
+        layer.over_damage(&mut got, (10, 8), dmg);
+        let mut want = base.clone();
+        for y in 0..64i32 {
+            for x in 0..180i32 {
+                if dmg
+                    .rects()
+                    .iter()
+                    .any(|&r| x >= r.left && x < r.right && y >= r.top && y < r.bottom)
+                {
+                    over(&mut want, &src, (10, 8), Rect::new(x, y, x + 1, y + 1));
+                }
+            }
+        }
+        assert_eq!(diff_pixels(&got, &want), 0);
+    }
+}
+
+#[test]
+fn sprite_cell_1to1_unrotated_and_fy_zero_match_scalar_reference() {
+    let mut rng = Rng(0x7711_2233);
+    let mut src = rng.picture(48, 36);
+    // Include fully transparent, fully opaque, and mixed 16-pixel spans.
+    for x in 0..16usize {
+        src.data_mut()[x * 4..x * 4 + 4].copy_from_slice(&[0, 0, 0, 0]);
+        src.data_mut()[(48 + x) * 4..(48 + x) * 4 + 4].copy_from_slice(&[200, 120, 40, 255]);
+    }
+    let cell = SpriteCell::from_pixmap(&src);
+    let mut base = Pixmap::new(96, 80).expect("frame");
+    base.fill(Color::from_rgba8(28, 34, 42, 255));
+
+    for (center, scale, clip) in [
+        ([48.0f32, 40.0f32], 1.0f32, Rect::new(0, 0, 96, 80)),
+        ([48.0, 40.0], 1.0, Rect::new(30, 25, 68, 55)),
+        ([48.35, 40.0], 1.0, Rect::new(10, 10, 86, 70)),
+        ([48.0, 40.0], 2.0, Rect::new(0, 0, 96, 80)),
+        ([48.25, 40.0], 0.5, Rect::new(20, 15, 76, 65)),
+    ] {
+        let mut got = base.clone();
+        let mut want = base.clone();
+        cell.stamp(&mut got, center, scale, 0.0, clip);
+        scalar_stamp(&src, &mut want, center, scale, 0.0, clip);
+        assert_eq!(
+            diff_pixels(&got, &want),
+            0,
+            "center={center:?} scale={scale} clip={clip:?}"
+        );
+    }
+}
+
+#[test]
+fn convert_scaled_separable_row_cache_matches_reference_on_upscale_half_and_subregions() {
+    let mut rng = Rng(0x1357_2468);
+    let src = rng.picture(1200, 240);
+    for (region, dw, dh) in [
+        (Rect::new(0, 0, 1200, 240), 600u32, 120u32), // exact 0.5x (wy == 128 everywhere)
+        (Rect::new(0, 0, 1200, 240), 1800, 360),      // 1.5x upscale (>1024px tile + row reuse)
+        (Rect::new(0, 0, 1200, 240), 800, 160),       // 0.67x fractional downscale
+        (Rect::new(40, 20, 940, 200), 1350, 270),     // 1.5x cropped region upscale
+        (Rect::new(0, 0, 1200, 1), 1500, 4),          // single-row source
+        (Rect::new(0, 0, 1, 240), 4, 360),            // single-column source
+    ] {
+        let mut dmg = Damage::new();
+        dmg.add(Rect::new(0, 0, 420, 140));
+        dmg.add(Rect::new(350, 90, 1200, 240));
+        let mut got = vec![0xdead_beefu32; (dw * dh) as usize + 3];
+        let mut want = got.clone();
+        let mut got_dmg = Vec::new();
+        convert_region_scaled_into(&src, region, &mut got, dw, dh, &dmg, &mut got_dmg)
+            .expect("convert");
+        let want_dmg = reference_convert_region_scaled(&src, region, &mut want, dw, dh, &dmg);
+        assert_eq!(got_dmg, want_dmg, "damage {dw}x{dh}");
+        assert_eq!(got, want, "pixels {dw}x{dh}");
+    }
+}
+
+#[test]
+fn raster_aet_small_wide_and_ultra_wide_tiling_preserve_strip_parity() {
+    // Exercises SMALL_TILE_W (<=256), WIDE_TILE_W (<=4096), and >4096 horizontal tiling
+    // fallback without external tiny-skia path dependencies.
+    let color = Color::from_rgba8(180, 120, 230, 195);
+    let mut full = Pixmap::new(4200, 48).expect("ultra-wide");
+    full.fill(Color::from_rgba8(16, 20, 28, 255));
+    let mut tiled = full.clone();
+
+    raster::fill_rrect(&mut full, 12.25, 6.5, 4175.5, 34.0, 11.0, color);
+    raster::stroke_round_line(&mut full, [20.5, 10.2], [4180.3, 38.7], 9.0, color);
+
+    for x in (0..4200).step_by(200) {
+        let clip = Rect::new(x, 0, (x + 200).min(4200), 48);
+        raster::fill_rrect_clipped(&mut tiled, 12.25, 6.5, 4175.5, 34.0, 11.0, color, clip);
+        raster::stroke_round_line_clipped(
+            &mut tiled,
+            [20.5, 10.2],
+            [4180.3, 38.7],
+            9.0,
+            color,
+            clip,
+        );
+    }
+    assert_eq!(diff_pixels(&full, &tiled), 0);
+}

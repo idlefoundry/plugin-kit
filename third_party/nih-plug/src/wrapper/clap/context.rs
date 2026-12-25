@@ -1,18 +1,19 @@
 use atomic_refcell::AtomicRefMut;
+use clap_sys::events::{clap_input_events, clap_output_events};
 use clap_sys::ext::remote_controls::{clap_remote_controls_page, CLAP_REMOTE_CONTROLS_COUNT};
 use clap_sys::id::{clap_id, CLAP_INVALID_ID};
 use clap_sys::string_sizes::CLAP_NAME_SIZE;
 use std::cell::Cell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::Arc;
 
-use super::wrapper::{OutputParamEvent, Task, Wrapper};
+use super::wrapper::{OutputParamEvent, StagedOutputEvent, Task, Wrapper};
 use crate::event_loop::EventLoop;
 use crate::prelude::{
     ClapPlugin, GuiContext, InitContext, ParamPtr, PluginApi, PluginNoteEvent, ProcessContext,
     ProcessMode, RemoteControlsContext, RemoteControlsPage, RemoteControlsSection, Transport,
 };
-use crate::wrapper::util::{strlcpy, OwnParamChange};
+use crate::wrapper::util::{clamp_output_event_timing, strlcpy};
 
 /// An [`InitContext`] implementation for the wrapper.
 ///
@@ -33,17 +34,38 @@ pub(crate) struct PendingInitContextRequests {
     latency_changed: Cell<Option<u32>>,
 }
 
-/// A [`ProcessContext`] implementation for the wrapper. This is a separate object so it can hold on
-/// to lock guards for event queues. Otherwise reading these events would require constant
-/// unnecessary atomic operations to lock the uncontested `RwLock`s.
+/// Zero-allocation cursor over a sub-block's slice of the host's `clap_input_events`.
+///
+/// CLAP guarantees `clap_process::in_events` remains live and immutable for the entire duration of
+/// `clap_plugin::process()`. Streaming directly from the host's event list avoids spooling into a
+/// heap-backed queue, guaranteeing zero audio-thread allocations for arbitrarily large input bursts
+/// while preserving exact event ordering and never dropping `NoteOff`, `Choke`, or other events.
+pub(super) struct InputEventStream<'a> {
+    pub(super) in_events: &'a clap_input_events,
+    pub(super) next_idx: u32,
+    pub(super) end_idx: u32,
+    pub(super) block_start: usize,
+    pub(super) block_len: usize,
+}
+
+/// A [`ProcessContext`] implementation for the wrapper. Borrows the host's input event list
+/// directly for lazy zero-allocation reading, and stages plugin-emitted note and parameter events
+/// into a fixed-capacity, never-growing buffer sorted in-place so CLAP's monotonic timestamp
+/// contract holds even when `send_event()` and `set_parameter_normalized()` are emitted out of
+/// order or exceed the staging capacity mid-sub-block.
 pub(crate) struct WrapperProcessContext<'a, P: ClapPlugin> {
     pub(super) wrapper: &'a Wrapper<P>,
-    pub(super) input_events_guard: AtomicRefMut<'a, VecDeque<PluginNoteEvent<P>>>,
-    pub(super) output_events_guard: AtomicRefMut<'a, VecDeque<PluginNoteEvent<P>>>,
-    /// The parameters the plugin sets itself, for the host's output events, and whether the host
-    /// gave a queue for them (PATCHES.md, change 10).
-    pub(super) own_param_changes_guard: AtomicRefMut<'a, Vec<OwnParamChange>>,
-    pub(super) host_listens: bool,
+    pub(super) input_events: Option<InputEventStream<'a>>,
+    /// The host's output event queue for this `process()` call, if provided.
+    pub(super) output_events: Option<&'a clap_output_events>,
+    /// Fixed-capacity preallocated staging buffer for plugin-emitted note and parameter events.
+    pub(super) staged_output_events: AtomicRefMut<'a, Vec<StagedOutputEvent<P>>>,
+    /// Monotonic emission counter used to preserve call order when timestamps tie.
+    pub(super) next_output_seq: &'a mut u64,
+    /// Monotonic timestamp floor across sub-blocks and mid-sub-block overflow flushes.
+    pub(super) min_output_time: &'a mut u32,
+    pub(super) block_start: usize,
+    pub(super) total_buffer_len: usize,
     pub(super) transport: Transport,
 }
 
@@ -119,11 +141,46 @@ impl<P: ClapPlugin> ProcessContext<P> for WrapperProcessContext<'_, P> {
     }
 
     fn next_event(&mut self) -> Option<PluginNoteEvent<P>> {
-        self.input_events_guard.pop_front()
+        let stream = self.input_events.as_mut()?;
+        while stream.next_idx < stream.end_idx {
+            let idx = stream.next_idx;
+            stream.next_idx += 1;
+            // SAFETY: `stream.in_events` is borrowed from `clap_process::in_events` for the
+            // duration of `clap_plugin::process()`, and `idx < end_idx <= size(in_events)`.
+            let raw_event = unsafe {
+                clap_call! { stream.in_events=>get(stream.in_events, idx) }
+            };
+            if let Some(event) = unsafe {
+                self.wrapper
+                    .decode_in_note_event(raw_event, stream.block_start, stream.block_len)
+            } {
+                return Some(event);
+            }
+        }
+        None
     }
 
     fn send_event(&mut self, event: PluginNoteEvent<P>) {
-        self.output_events_guard.push_back(event);
+        if let Some(out_events) = self.output_events {
+            let time = clamp_output_event_timing(
+                event.timing().saturating_add(self.block_start as u32),
+                self.total_buffer_len as u32,
+            );
+            if self.staged_output_events.len() == self.staged_output_events.capacity() {
+                // SAFETY: `out_events` is borrowed from `clap_process::out_events` for this call.
+                unsafe {
+                    self.wrapper.flush_staged_output_events(
+                        out_events,
+                        &mut self.staged_output_events,
+                        self.min_output_time,
+                    );
+                }
+            }
+            let seq = *self.next_output_seq;
+            *self.next_output_seq = seq.wrapping_add(1);
+            self.staged_output_events
+                .push(StagedOutputEvent::Note { time, seq, event });
+        }
     }
 
     fn set_latency_samples(&self, samples: u32) {
@@ -136,8 +193,12 @@ impl<P: ClapPlugin> ProcessContext<P> for WrapperProcessContext<'_, P> {
 
     fn set_parameter_normalized(&mut self, param: ParamPtr, normalized: f32, timing: u32) -> bool {
         self.wrapper.set_own_parameter(
-            &mut self.own_param_changes_guard,
-            self.host_listens,
+            self.output_events,
+            &mut self.staged_output_events,
+            self.next_output_seq,
+            self.min_output_time,
+            self.block_start,
+            self.total_buffer_len,
             param,
             normalized,
             timing,

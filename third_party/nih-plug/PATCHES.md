@@ -101,7 +101,7 @@ host, the editor and the saved state would not see:
     - **CLAP:** a `CLAP_EVENT_PARAM_VALUE` output event at the change's time, flagged
       `CLAP_EVENT_DONT_RECORD`, no gesture: `clap/ext/params.h`'s "Turning a knob via plugin's
       internal MIDI mapping", where recording both the MIDI and the parameter would conflict
-      (`src/wrapper/clap/context.rs`; `Wrapper::set_own_parameter` and `handle_out_events` in
+      (`src/wrapper/clap/context.rs`; `Wrapper::set_own_parameter` and `flush_staged_output_events` in
       `src/wrapper/clap/wrapper.rs`, after the editor's changes, in time order). Nothing more:
       Bitwig Studio 5.2.7 does not apply such an event to its own display (without the flag it
       did, and made an undo step of each), but a values rescan after each block was not the
@@ -114,9 +114,12 @@ host, the editor and the saved state would not see:
       is armed.
     - **The standalone:** set at once; no host to tell (`src/wrapper/standalone/`).
 
-    Each wrapper reserves room for 1024 such changes a process call when it is made
-    (`OWN_PARAM_CHANGES`, `src/wrapper/util.rs`), so nothing is allocated, locked or waited for
-    on the audio thread; past it a change is set but not told, and the call returns `false`.
+    Each wrapper originally reserved room for 1024 such changes a process call when it was made
+    (`OWN_PARAM_CHANGES`, `src/wrapper/util.rs`), so nothing was allocated, locked or waited for
+    on the audio thread; in CLAP this dedicated queue was later unified into the fixed-capacity
+    monotonic output staging buffer of change 27 (which flushes sorted batches on overflow instead
+    of dropping, and floors repeated writes to the same parameter to that parameter's prior staged
+    timestamp so host-visible order matches write order whenever `out_events.try_push` accepts).
     And **at one sample, the host's parameter changes come before the events the plugin reads**,
     whatever the host's order, so that a controller setting a parameter follows the automation of
     it at that sample rather than winning or losing by chance: in VST3 the process call's events
@@ -366,3 +369,40 @@ Then update the commit above, and `nih_plug_xtask`'s `rev` in each plug-in's wor
     Covered by unit tests in `src/params/range.rs`, `src/params/float.rs`, and
     `src/context/gui.rs`, and by the in-process CLAP integration and zero-allocation regression
     tests in `crates/plugin-kit-test/tests/clap_nonfinite.rs`.
+
+27. **CLAP event I/O eliminates RT heap growth while preserving monotonic timestamp ordering.**
+    Previously `Wrapper::new` allocated `VecDeque::with_capacity(512)` for both `input_events`
+    and `output_events`, and `handle_in_event` / `WrapperProcessContext::send_event` pushed
+    unboundedly, triggering real-time heap reallocations as soon as a block exceeded 512 MIDI,
+    note, expression, or polyphonic modulation events (and even during `clap_plugin_params::flush`
+    where buffered note events were never read).
+    - `WrapperProcessContext` (`src/wrapper/clap/context.rs`) borrows the host's
+      `clap_input_events` over each sub-block's `[event_start_idx, event_end_idx)` range and
+      decodes note, MIDI, note-expression, poly-modulation, and mono-automation events lazily in
+      `next_event()`. No input events are buffered or dropped for any burst size.
+    - `handle_in_events_until` (`src/wrapper/clap/wrapper.rs`) checks every event uniformly
+      (including `start_idx` itself, so a lone automation event at `time > block_start` splits
+      before applying), clamps split boundaries to `total_buffer_len - 1` so out-of-range host
+      timestamps can never construct oversized audio slices, caches verified same-timestamp groups
+      so `split_before` remains O(n) under large simultaneous bursts, and lets `ext_params_flush`
+      apply parameter updates without spooling note events.
+    - Queued GUI parameter edits (`output_parameter_events`) flush at `block_start` (floored by
+      `min_output_time`) before `Plugin::process()`. Plugin-emitted `send_event()` and
+      `set_parameter_normalized()` events share a single preallocated fixed-capacity staging
+      buffer (`STAGED_OUTPUT_EVENTS_CAPACITY = 1024`, replacing `output_events` and
+      `own_param_changes`) that never grows on the audio thread: at each sub-block boundary — and
+      immediately mid-sub-block if capacity is reached — staged events are sorted strictly in-place
+      (`sort_unstable_by_key` on `(time, seq)`) and flushed to `clap_output_events` under a
+      monotonic `min_output_time` floor so CLAP's non-decreasing `header.time` invariant holds
+      even for out-of-order mixed events or bursts exceeding 1,024 events. Repeated writes to the
+      same parameter during a cycle also floor their staged timestamp to the parameter's previous
+      staged timestamp so sorting never reorders same-parameter updates and the host converges to
+      the plugin's final stored value whenever `out_events.try_push` accepts the emitted events.
+    - Mid-block `CLAP_EVENT_TRANSPORT` updates record their sample position so subsequent
+      sub-blocks advance `Transport` beat/second positions from the latest transport event's
+      timestamp rather than frame 0 while playing (and hold position when playback is stopped).
+    - `pending_state_updates` guards the zero-capacity GUI state-restore channel check at the end
+      of `process()` so the hot path avoids touching `crossbeam-channel` when no state restore is
+      pending.
+    Covered by the counting-allocator regression tests in
+    `crates/plugin-kit-test/tests/clap_event_queue_rt.rs`.

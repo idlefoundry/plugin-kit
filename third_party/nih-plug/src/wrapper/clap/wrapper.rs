@@ -1,5 +1,5 @@
 use atomic_float::AtomicF32;
-use atomic_refcell::{AtomicRefCell, AtomicRefMut};
+use atomic_refcell::AtomicRefCell;
 use clap_sys::events::{
     clap_event_header, clap_event_midi, clap_event_midi_sysex, clap_event_note,
     clap_event_note_expression, clap_event_param_gesture, clap_event_param_mod,
@@ -66,18 +66,20 @@ use crossbeam::queue::ArrayQueue;
 use parking_lot::Mutex;
 use std::any::Any;
 use std::borrow::Borrow;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::ffi::{c_void, CStr};
 use std::mem;
 use std::num::NonZeroU32;
 use std::os::raw::c_char;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::thread::{self, ThreadId};
 use std::time::Duration;
 
-use super::context::{WrapperGuiContext, WrapperInitContext, WrapperProcessContext};
+use super::context::{
+    InputEventStream, WrapperGuiContext, WrapperInitContext, WrapperProcessContext,
+};
 use super::descriptor::PluginDescriptor;
 use super::util::ClapPtr;
 use crate::event_loop::{BackgroundThread, EventLoop, MainThreadExecutor, TASK_QUEUE_CAPACITY};
@@ -94,7 +96,6 @@ use crate::wrapper::state::{self, PluginState};
 use crate::wrapper::util::buffer_management::{BufferManager, ChannelPointers};
 use crate::wrapper::util::{
     clamp_input_event_timing, clamp_output_event_timing, hash_param_id, process_wrapper, strlcpy,
-    OwnParamChange, OWN_PARAM_CHANGES,
 };
 
 // Private host capability; keep the versioned ID in sync with clap-wrapper's
@@ -105,6 +106,12 @@ const HOST_NATIVE_WINDOW_OCCLUSION_UNRELIABLE: &CStr =
 /// How many output parameter changes we can store in our output parameter change queue. Storing
 /// more than this many parameters at a time will cause changes to get lost.
 const OUTPUT_EVENT_QUEUE_CAPACITY: usize = 2048;
+
+/// Preallocated fixed capacity for staging plugin-emitted CLAP output events per sub-block.
+/// The staging `Vec` is never allowed to grow on the audio thread: when full, it sorts in-place
+/// (zero allocations) and flushes to `clap_output_events`, advancing a monotonic timestamp floor
+/// so CLAP's non-decreasing `header.time` invariant holds across arbitrary burst sizes.
+const STAGED_OUTPUT_EVENTS_CAPACITY: usize = 1024;
 
 pub struct Wrapper<P: ClapPlugin> {
     /// A reference to this object, upgraded to an `Arc<Self>` for the GUI context.
@@ -140,19 +147,10 @@ pub struct Wrapper<P: ClapPlugin> {
     current_buffer_config: AtomicCell<Option<BufferConfig>>,
     /// The current audio processing mode. Set through the render extension. Defaults to realtime.
     pub current_process_mode: AtomicCell<ProcessMode>,
-    /// The incoming events for the plugin, if `P::MIDI_INPUT` is set to `MidiConfig::Basic` or
-    /// higher.
-    ///
-    /// TODO: Maybe load these lazily at some point instead of needing to spool them all to this
-    ///       queue first
-    input_events: AtomicRefCell<VecDeque<PluginNoteEvent<P>>>,
-    /// Stores any events the plugin has output during the current processing cycle, analogous to
-    /// `input_events`.
-    output_events: AtomicRefCell<VecDeque<PluginNoteEvent<P>>>,
-    /// The parameters the plugin set itself during the current `process()` call, for
-    /// [`handle_out_events()`][Self::handle_out_events()] to tell the host (PATCHES.md, change 10).
-    /// Its room is reserved here: it never grows.
-    own_param_changes: AtomicRefCell<Vec<OwnParamChange>>,
+    /// Preallocated fixed-capacity staging buffer for plugin-emitted note and own-parameter output
+    /// events during `process()`. Never grows on the audio thread; flushed in timestamp order at
+    /// sub-block boundaries (and mid-sub-block if saturated, under a monotonic timestamp floor).
+    staged_output_events: AtomicRefCell<Vec<StagedOutputEvent<P>>>,
     /// The last process status returned by the plugin. This is used for tail handling.
     last_process_status: AtomicCell<ProcessStatus>,
     /// The current latency in samples, as set by the plugin through the [`ProcessContext`]. Uses
@@ -172,6 +170,10 @@ pub struct Wrapper<P: ClapPlugin> {
     updated_state_sender: channel::Sender<PluginState>,
     /// The receiver belonging to [`new_state_sender`][Self::new_state_sender].
     updated_state_receiver: channel::Receiver<PluginState>,
+    /// Number of GUI threads currently waiting in `updated_state_sender.send_timeout()`. Checked
+    /// on the audio thread so the common case avoids touching the zero-capacity channel (and any
+    /// first-touch thread-local allocation or internal mutex lock inside crossbeam-channel).
+    pending_state_updates: AtomicUsize,
 
     // We'll query all of the host's extensions upfront
     host_callback: ClapPtr<clap_host>,
@@ -321,6 +323,40 @@ pub enum OutputParamEvent {
     /// Begin an automation gesture. This must always be sent after sending one or more [`SetValue`]
     /// events.
     EndGesture { param_hash: u32 },
+}
+
+/// A plugin-emitted output event staged in a fixed-capacity buffer for in-place chronological
+/// sorting before emission to `clap_output_events`.
+pub(crate) enum StagedOutputEvent<P: ClapPlugin> {
+    /// A parameter change authored by the plugin during `process()` (`CLAP_EVENT_DONT_RECORD`).
+    OwnParam {
+        time: u32,
+        seq: u64,
+        param_hash: u32,
+        clap_plain_value: f64,
+    },
+    /// A note/MIDI/expression event emitted via `ProcessContext::send_event()`.
+    Note {
+        time: u32,
+        seq: u64,
+        event: PluginNoteEvent<P>,
+    },
+}
+
+impl<P: ClapPlugin> StagedOutputEvent<P> {
+    #[inline]
+    fn time(&self) -> u32 {
+        match self {
+            Self::OwnParam { time, .. } | Self::Note { time, .. } => *time,
+        }
+    }
+
+    #[inline]
+    fn seq(&self) -> u64 {
+        match self {
+            Self::OwnParam { seq, .. } | Self::Note { seq, .. } => *seq,
+        }
+    }
 }
 
 /// Because CLAP has this [`clap_host::request_host_callback()`] function, we don't need to use
@@ -566,9 +602,9 @@ impl<P: ClapPlugin> Wrapper<P> {
             ),
             current_buffer_config: AtomicCell::new(None),
             current_process_mode: AtomicCell::new(ProcessMode::Realtime),
-            input_events: AtomicRefCell::new(VecDeque::with_capacity(512)),
-            output_events: AtomicRefCell::new(VecDeque::with_capacity(512)),
-            own_param_changes: AtomicRefCell::new(Vec::with_capacity(OWN_PARAM_CHANGES)),
+            staged_output_events: AtomicRefCell::new(Vec::with_capacity(
+                STAGED_OUTPUT_EVENTS_CAPACITY,
+            )),
             last_process_status: AtomicCell::new(ProcessStatus::Normal),
             current_latency: AtomicU32::new(0),
             // This is initialized just before calling `Plugin::initialize()` so that during the
@@ -579,6 +615,7 @@ impl<P: ClapPlugin> Wrapper<P> {
             )),
             updated_state_sender,
             updated_state_receiver,
+            pending_state_updates: AtomicUsize::new(0),
 
             host_callback,
 
@@ -765,31 +802,46 @@ impl<P: ClapPlugin> Wrapper<P> {
         }
     }
 
-    /// `host_listens`: the host gave an output events queue to this process call, so the
-    /// plugin's own parameter changes can be told to it (PATCHES.md, change 10).
-    fn make_process_context(
-        &self,
+    /// Build a zero-allocation [`WrapperProcessContext`] borrowing the host's CLAP event lists
+    /// and the wrapper's fixed-capacity output staging buffer for the current sub-block.
+    #[allow(clippy::too_many_arguments)]
+    fn make_process_context<'a>(
+        &'a self,
         transport: Transport,
-        host_listens: bool,
-    ) -> WrapperProcessContext<'_, P> {
+        input_events: Option<InputEventStream<'a>>,
+        output_events: Option<&'a clap_output_events>,
+        next_output_seq: &'a mut u64,
+        min_output_time: &'a mut u32,
+        block_start: usize,
+        total_buffer_len: usize,
+    ) -> WrapperProcessContext<'a, P> {
         WrapperProcessContext {
             wrapper: self,
-            input_events_guard: self.input_events.borrow_mut(),
-            output_events_guard: self.output_events.borrow_mut(),
-            own_param_changes_guard: self.own_param_changes.borrow_mut(),
-            host_listens,
+            input_events,
+            output_events,
+            staged_output_events: self.staged_output_events.borrow_mut(),
+            next_output_seq,
+            min_output_time,
+            block_start,
+            total_buffer_len,
             transport,
         }
     }
 
     /// The plugin's own change of a parameter during `process()`, `timing` samples into the run
     /// (PATCHES.md, change 10): set as the host's automation is set (the value, its smoother, the
-    /// editor told), and kept in `own` for [`handle_out_events()`][Self::handle_out_events()] to
-    /// tell the host. Returns whether the host will be told.
+    /// editor told), and staged for chronological emission to the host's `out_events` with
+    /// `CLAP_EVENT_DONT_RECORD` and no gesture. When the fixed-capacity staging buffer fills
+    /// mid-sub-block, it sorts in-place and flushes to `out_events` without reallocating.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn set_own_parameter(
         &self,
-        own: &mut Vec<OwnParamChange>,
-        host_listens: bool,
+        out_events: Option<&clap_output_events>,
+        staged: &mut Vec<StagedOutputEvent<P>>,
+        next_output_seq: &mut u64,
+        min_output_time: &mut u32,
+        current_sample_idx: usize,
+        total_buffer_len: usize,
         param: ParamPtr,
         normalized: f32,
         timing: u32,
@@ -809,14 +861,48 @@ impl<P: ClapPlugin> Wrapper<P> {
             ClapParamUpdate::PlainValueSet(f64::from(normalized) * steps),
             self.current_buffer_config.load().map(|c| c.sample_rate),
         );
-        if !host_listens || own.len() >= own.capacity() {
+        let Some(out) = out_events else {
             return false;
+        };
+        // SAFETY: as above.
+        let clap_plain_value = f64::from(unsafe { param.unmodulated_normalized_value() }) * steps;
+        let mut time = clamp_output_event_timing(
+            timing.saturating_add(current_sample_idx as u32),
+            total_buffer_len as u32,
+        );
+        if staged.len() == staged.capacity() {
+            // SAFETY: `out` is the host's live `clap_output_events` for this process call.
+            unsafe {
+                self.flush_staged_output_events(out, staged, min_output_time);
+            }
         }
-        own.push(OwnParamChange {
-            hash,
-            timing,
-            // SAFETY: as above.
-            normalized: unsafe { param.unmodulated_normalized_value() },
+        // Preserve per-parameter write order: floor `time` to `*min_output_time` (covering any
+        // earlier flushed batch) and to the most recent staged write for the same `param_hash`.
+        // Because prior writes for `hash` are already non-decreasing in `time`, the latest match
+        // in reverse order carries the maximum staged timestamp for `hash`, ensuring sorting by
+        // `(time, seq)` never reorders two writes to the same parameter and the host always
+        // converges to the plugin's final stored value.
+        time = time.max(*min_output_time);
+        for existing in staged.iter().rev() {
+            if let StagedOutputEvent::OwnParam {
+                time: prev_time,
+                param_hash,
+                ..
+            } = existing
+            {
+                if *param_hash == hash {
+                    time = time.max(*prev_time);
+                    break;
+                }
+            }
+        }
+        let seq = *next_output_seq;
+        *next_output_seq = seq.wrapping_add(1);
+        staged.push(StagedOutputEvent::OwnParam {
+            time,
+            seq,
+            param_hash: hash,
+            clap_plain_value,
         });
         true
     }
@@ -957,43 +1043,32 @@ impl<P: ClapPlugin> Wrapper<P> {
         }
     }
 
-    /// Handle all incoming events from an event queue. This will clear `self.input_events` first.
+    /// Handle all incoming parameter events from an event queue (used by
+    /// `clap_plugin_params::flush()`). Note/MIDI events are not spooled because `flush()` does not
+    /// invoke `Plugin::process()`, keeping flush strictly zero-allocation for arbitrarily large
+    /// event bursts.
     ///
     /// # Safety
     ///
     /// `in_` must contain only pointers to valid data (Clippy insists on there being a safety
     /// section here).
-    pub unsafe fn handle_in_events(
-        &self,
-        in_: &clap_input_events,
-        current_sample_idx: usize,
-        total_buffer_len: usize,
-    ) {
-        let mut input_events = self.input_events.borrow_mut();
-        input_events.clear();
-
+    pub unsafe fn handle_in_events(&self, in_: &clap_input_events) {
         let num_events = clap_call! { in_=>size(in_) };
         for event_idx in 0..num_events {
             let event = clap_call! { in_=>get(in_, event_idx) };
-            self.handle_in_event(
-                event,
-                &mut input_events,
-                None,
-                current_sample_idx,
-                total_buffer_len,
-            );
+            self.apply_in_event(event, None);
         }
     }
 
-    /// Similar to [`handle_in_events()`][Self::handle_in_events()], but will stop just before an
-    /// event if the predicate returns true for that events. This predicate is only called for
-    /// events that occur after `current_sample_idx`. This is used to stop before a tempo or time
-    /// signature change, or before next parameter change event with `raw_event.time >
-    /// current_sample_idx` and return the **absolute** (relative to the entire buffer that's being
-    /// split) sample index of that event along with the its index in the event queue as a
-    /// `(sample_idx, event_idx)` tuple. This allows for splitting the audio buffer into segments
-    /// with distinct sample values to enable sample accurate automation without modifications to the
-    /// wrapped plugin.
+    /// Scan incoming CLAP events starting at `resume_from_event_idx` and apply parameter and
+    /// transport side effects until just before the first event after `current_sample_idx` where
+    /// `stop_predicate` returns `true` (or until the end of `in_`).
+    ///
+    /// Returns `(event_end_idx, next_split)` where `resume_from_event_idx..event_end_idx` is the
+    /// exact index range of CLAP events belonging to this sub-block for lazy decoding in
+    /// `ProcessContext::next_event()`, and `next_split` is `Some((sample_idx, event_idx))` when a
+    /// subsequent sub-block must be processed. Note/MIDI/expression/poly-mod events are never
+    /// spooled into a heap queue, guaranteeing zero RT heap allocations for any burst size.
     ///
     /// # Safety
     ///
@@ -1002,20 +1077,22 @@ impl<P: ClapPlugin> Wrapper<P> {
     pub unsafe fn handle_in_events_until(
         &self,
         in_: &clap_input_events,
-        transport_info: &mut *const clap_event_transport,
+        transport_info: &mut (*const clap_event_transport, usize),
         current_sample_idx: usize,
         total_buffer_len: usize,
         resume_from_event_idx: usize,
         stop_predicate: impl Fn(*const clap_event_header) -> bool,
-    ) -> Option<(usize, usize)> {
-        let mut input_events = self.input_events.borrow_mut();
-        input_events.clear();
-
-        // To achieve this, we'll always read one event ahead
+    ) -> (u32, Option<(usize, usize)>) {
         let num_events = clap_call! { in_=>size(in_) };
-        if num_events == 0 {
-            return None;
+        let start_idx = resume_from_event_idx as u32;
+        if num_events == 0 || start_idx >= num_events {
+            return (num_events, None);
         }
+
+        // Clamp out-of-range host timestamps (`time >= total_buffer_len`) to the last valid sample
+        // so split boundaries can never construct an audio slice past `total_buffer_len`.
+        let last_valid_sample = total_buffer_len.saturating_sub(1);
+        let clamp_time = |raw_time: u32| (raw_time as usize).min(last_valid_sample);
 
         // An event at a later sample than the run's start, followed at that same sample by one
         // the run would be split at (a parameter change, say): the run is split before this one
@@ -1023,89 +1100,64 @@ impl<P: ClapPlugin> Wrapper<P> {
         // the plugin reads, whatever the host's order among them. A MIDI CC the plugin sets a
         // parameter from (PATCHES.md, change 10) then follows automation of that parameter at its
         // sample rather than coming before or after it by chance.
-        let split_before = |idx: u32, event: *const clap_event_header| -> bool {
+        //
+        // Track the end of the last same-timestamp group already proven free of split events so
+        // large simultaneous bursts stay O(n) rather than O(n^2).
+        let mut checked_no_split_until = start_idx;
+        let mut split_before = |idx: u32, event_time: usize| -> bool {
             // SAFETY: the host's events, valid for this call (as everywhere here).
             unsafe {
-                if event.is_null() {
+                if idx < checked_no_split_until {
                     return false;
                 }
-                let time = (*event).time;
-                if time <= current_sample_idx as u32 || stop_predicate(event) {
-                    return false;
-                }
-                for later_idx in (idx + 1)..num_events {
-                    let later: *const clap_event_header = clap_call! { in_=>get(in_, later_idx) };
+                let mut group_end = idx + 1;
+                while group_end < num_events {
+                    let later: *const clap_event_header = clap_call! { in_=>get(in_, group_end) };
                     if later.is_null() {
+                        group_end += 1;
                         continue;
                     }
-                    if (*later).time != time {
+                    if clamp_time((*later).time) != event_time {
                         break;
                     }
                     if stop_predicate(later) {
                         return true;
                     }
+                    group_end += 1;
                 }
+                checked_no_split_until = group_end;
                 false
             }
         };
 
-        let start_idx = resume_from_event_idx as u32;
-        let mut event: *const clap_event_header = clap_call! { in_=>get(in_, start_idx) };
-        for next_event_idx in (start_idx + 1)..num_events {
-            if split_before(next_event_idx - 1, event) {
-                return Some(((*event).time as usize, (next_event_idx - 1) as usize));
+        // Check every event uniformly (including `start_idx` itself) so a lone automation or
+        // transport event at `time > current_sample_idx` splits before applying its change.
+        for event_idx in start_idx..num_events {
+            let event: *const clap_event_header = clap_call! { in_=>get(in_, event_idx) };
+            if !event.is_null() {
+                let event_time = clamp_time((*event).time);
+                if event_time > current_sample_idx
+                    && (stop_predicate(event) || split_before(event_idx, event_time))
+                {
+                    return (event_idx, Some((event_time, event_idx as usize)));
+                }
             }
-            self.handle_in_event(
-                event,
-                &mut input_events,
-                Some(transport_info),
-                current_sample_idx,
-                total_buffer_len,
-            );
-
-            // Stop just before the next parameter change or transport information event at a sample
-            // after the current sample
-            let next_event: *const clap_event_header = clap_call! { in_=>get(in_, next_event_idx) };
-            if !next_event.is_null()
-                && (*next_event).time > current_sample_idx as u32
-                && stop_predicate(next_event)
-            {
-                return Some(((*next_event).time as usize, next_event_idx as usize));
-            }
-
-            event = next_event;
+            self.apply_in_event(event, Some((transport_info, last_valid_sample)));
         }
 
-        // Don't forget about the last event (none follows it at its sample)
-        self.handle_in_event(
-            event,
-            &mut input_events,
-            Some(transport_info),
-            current_sample_idx,
-            total_buffer_len,
-        );
-
-        None
+        (num_events, None)
     }
 
-    /// Write the unflushed parameter changes to the host's output event queue. The sample index is
-    /// used as part of splitting up the input buffer for sample accurate automation changes. This
-    /// will also modify the actual parameter values, since we should only do that while the wrapped
-    /// plugin is not actually processing audio.
-    ///
-    /// The `total_buffer_len` argument is used to clamp out of bounds events to the buffer's length.
+    /// Write the unflushed GUI parameter changes to the host's output event queue at
+    /// `current_sample_idx`. This also updates the actual parameter values while the wrapped
+    /// plugin is not executing `process()`.
     ///
     /// # Safety
     ///
     /// `out` must be a valid object (Clippy insists on there being a safety section here).
-    pub unsafe fn handle_out_events(
-        &self,
-        out: &clap_output_events,
-        current_sample_idx: usize,
-        total_buffer_len: usize,
-    ) {
-        // We'll always write these events to the first sample, so even when we add note output we
-        // shouldn't have to think about interleaving events here
+    pub unsafe fn handle_out_events(&self, out: &clap_output_events, current_sample_idx: usize) {
+        // Write GUI edits at the start of the current sub-block before `Plugin::process()` streams
+        // note and plugin-authored parameter events at `time >= current_sample_idx`.
         let sample_rate = self.current_buffer_config.load().map(|c| c.sample_rate);
         while let Some(change) = self.output_parameter_events.pop() {
             let push_successful = match change {
@@ -1170,369 +1222,392 @@ impl<P: ClapPlugin> Wrapper<P> {
 
             nih_debug_assert!(push_successful);
         }
+    }
 
-        // The parameters the plugin set itself in this run, at their times, flagged not to be
-        // recorded: what set them (a MIDI CC, say) is what the host records, and recording both
-        // would conflict (`clap/ext/params.h`: "Turning a knob via plugin's internal MIDI
-        // mapping"). No gesture: the plugin's own change is not the user's edit of the parameter.
-        // In time order after the editor's above, which are at the run's start (PATCHES.md,
-        // change 10).
-        let mut own = self.own_param_changes.borrow_mut();
-        for change in own.iter() {
-            let steps = self
-                .param_by_hash
-                .get(&change.hash)
-                .and_then(|p| unsafe { p.step_count() })
-                .unwrap_or(1) as f64;
-            let event = clap_event_param_value {
-                header: clap_event_header {
-                    size: mem::size_of::<clap_event_param_value>() as u32,
-                    time: clamp_output_event_timing(
-                        change.timing + current_sample_idx as u32,
-                        total_buffer_len as u32,
+    /// Sort and flush all staged plugin output events in-place (zero heap allocations) to the
+    /// host's `clap_output_events`, clamping each event's emitted timestamp to at least
+    /// `*min_output_time` so CLAP's non-decreasing `header.time` invariant is preserved across
+    /// sub-blocks and mid-sub-block overflow flushes.
+    ///
+    /// # Safety
+    ///
+    /// `out` must be a valid `clap_output_events` for the active `process()` call.
+    pub(crate) unsafe fn flush_staged_output_events(
+        &self,
+        out: &clap_output_events,
+        staged: &mut Vec<StagedOutputEvent<P>>,
+        min_output_time: &mut u32,
+    ) {
+        if staged.is_empty() {
+            return;
+        }
+        // `sort_unstable_by_key` sorts strictly in-place (0 heap allocations); the monotonic
+        // `seq` tie-breaker preserves exact emission order for equal timestamps.
+        staged.sort_unstable_by_key(|ev| (ev.time(), ev.seq()));
+
+        for ev in staged.drain(..) {
+            let emit_time = ev.time().max(*min_output_time);
+            match ev {
+                StagedOutputEvent::OwnParam {
+                    param_hash,
+                    clap_plain_value,
+                    ..
+                } => {
+                    *min_output_time = emit_time;
+                    let event = clap_event_param_value {
+                        header: clap_event_header {
+                            size: mem::size_of::<clap_event_param_value>() as u32,
+                            time: emit_time,
+                            space_id: CLAP_CORE_EVENT_SPACE_ID,
+                            type_: CLAP_EVENT_PARAM_VALUE,
+                            flags: CLAP_EVENT_DONT_RECORD,
+                        },
+                        param_id: param_hash,
+                        cookie: std::ptr::null_mut(),
+                        port_index: -1,
+                        note_id: -1,
+                        channel: -1,
+                        key: -1,
+                        value: clap_plain_value,
+                    };
+                    let push_successful = clap_call! { out=>try_push(out, &event.header) };
+                    nih_debug_assert!(push_successful);
+                }
+                StagedOutputEvent::Note { event, .. } => {
+                    if self.push_out_note_event(out, event, emit_time) {
+                        *min_output_time = emit_time;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Translate and emit a single plugin output note/MIDI event at `time` into the host's
+    /// `clap_output_events`. Returns `true` if the event was valid for the plugin's MIDI config
+    /// and passed to `out->try_push`.
+    ///
+    /// # Safety
+    ///
+    /// `out` must be a valid `clap_output_events` for the active `process()` call.
+    pub(crate) unsafe fn push_out_note_event(
+        &self,
+        out: &clap_output_events,
+        event: PluginNoteEvent<P>,
+        time: u32,
+    ) -> bool {
+        let push_successful = match event {
+            NoteEvent::NoteOn {
+                timing: _,
+                voice_id,
+                channel,
+                note,
+                velocity,
+            } if P::MIDI_OUTPUT >= MidiConfig::Basic => {
+                let event = clap_event_note {
+                    header: clap_event_header {
+                        size: mem::size_of::<clap_event_note>() as u32,
+                        time,
+                        space_id: CLAP_CORE_EVENT_SPACE_ID,
+                        type_: CLAP_EVENT_NOTE_ON,
+                        // We don't have a way to denote live events
+                        flags: 0,
+                    },
+                    note_id: voice_id.unwrap_or(-1),
+                    port_index: 0,
+                    channel: channel as i16,
+                    key: note as i16,
+                    velocity: velocity as f64,
+                };
+
+                clap_call! { out=>try_push(out, &event.header) }
+            }
+            NoteEvent::NoteOff {
+                timing: _,
+                voice_id,
+                channel,
+                note,
+                velocity,
+            } if P::MIDI_OUTPUT >= MidiConfig::Basic => {
+                let event = clap_event_note {
+                    header: clap_event_header {
+                        size: mem::size_of::<clap_event_note>() as u32,
+                        time,
+                        space_id: CLAP_CORE_EVENT_SPACE_ID,
+                        type_: CLAP_EVENT_NOTE_OFF,
+                        flags: 0,
+                    },
+                    note_id: voice_id.unwrap_or(-1),
+                    port_index: 0,
+                    channel: channel as i16,
+                    key: note as i16,
+                    velocity: velocity as f64,
+                };
+
+                clap_call! { out=>try_push(out, &event.header) }
+            }
+            // NOTE: This is gated behind `P::MIDI_INPUT`, because this is a merely a hint event
+            //       for the host. It is not output to any other plugin or device.
+            NoteEvent::VoiceTerminated {
+                timing: _,
+                voice_id,
+                channel,
+                note,
+            } if P::MIDI_INPUT >= MidiConfig::Basic => {
+                let event = clap_event_note {
+                    header: clap_event_header {
+                        size: mem::size_of::<clap_event_note>() as u32,
+                        time,
+                        space_id: CLAP_CORE_EVENT_SPACE_ID,
+                        type_: CLAP_EVENT_NOTE_END,
+                        flags: 0,
+                    },
+                    note_id: voice_id.unwrap_or(-1),
+                    port_index: 0,
+                    channel: channel as i16,
+                    key: note as i16,
+                    velocity: 0.0,
+                };
+
+                clap_call! { out=>try_push(out, &event.header) }
+            }
+            NoteEvent::PolyPressure {
+                timing: _,
+                voice_id,
+                channel,
+                note,
+                pressure,
+            } if P::MIDI_OUTPUT >= MidiConfig::Basic => {
+                let event = clap_event_note_expression {
+                    header: clap_event_header {
+                        size: mem::size_of::<clap_event_note_expression>() as u32,
+                        time,
+                        space_id: CLAP_CORE_EVENT_SPACE_ID,
+                        type_: CLAP_EVENT_NOTE_EXPRESSION,
+                        flags: 0,
+                    },
+                    expression_id: CLAP_NOTE_EXPRESSION_PRESSURE,
+                    note_id: voice_id.unwrap_or(-1),
+                    port_index: 0,
+                    channel: channel as i16,
+                    key: note as i16,
+                    value: pressure as f64,
+                };
+
+                clap_call! { out=>try_push(out, &event.header) }
+            }
+            NoteEvent::PolyVolume {
+                timing: _,
+                voice_id,
+                channel,
+                note,
+                gain,
+            } if P::MIDI_OUTPUT >= MidiConfig::Basic => {
+                let event = clap_event_note_expression {
+                    header: clap_event_header {
+                        size: mem::size_of::<clap_event_note_expression>() as u32,
+                        time,
+                        space_id: CLAP_CORE_EVENT_SPACE_ID,
+                        type_: CLAP_EVENT_NOTE_EXPRESSION,
+                        flags: 0,
+                    },
+                    expression_id: CLAP_NOTE_EXPRESSION_VOLUME,
+                    note_id: voice_id.unwrap_or(-1),
+                    port_index: 0,
+                    channel: channel as i16,
+                    key: note as i16,
+                    value: gain as f64,
+                };
+
+                clap_call! { out=>try_push(out, &event.header) }
+            }
+            NoteEvent::PolyPan {
+                timing: _,
+                voice_id,
+                channel,
+                note,
+                pan,
+            } if P::MIDI_OUTPUT >= MidiConfig::Basic => {
+                let event = clap_event_note_expression {
+                    header: clap_event_header {
+                        size: mem::size_of::<clap_event_note_expression>() as u32,
+                        time,
+                        space_id: CLAP_CORE_EVENT_SPACE_ID,
+                        type_: CLAP_EVENT_NOTE_EXPRESSION,
+                        flags: 0,
+                    },
+                    expression_id: CLAP_NOTE_EXPRESSION_PAN,
+                    note_id: voice_id.unwrap_or(-1),
+                    port_index: 0,
+                    channel: channel as i16,
+                    key: note as i16,
+                    value: (pan as f64 + 1.0) / 2.0,
+                };
+
+                clap_call! { out=>try_push(out, &event.header) }
+            }
+            NoteEvent::PolyTuning {
+                timing: _,
+                voice_id,
+                channel,
+                note,
+                tuning,
+            } if P::MIDI_OUTPUT >= MidiConfig::Basic => {
+                let event = clap_event_note_expression {
+                    header: clap_event_header {
+                        size: mem::size_of::<clap_event_note_expression>() as u32,
+                        time,
+                        space_id: CLAP_CORE_EVENT_SPACE_ID,
+                        type_: CLAP_EVENT_NOTE_EXPRESSION,
+                        flags: 0,
+                    },
+                    expression_id: CLAP_NOTE_EXPRESSION_TUNING,
+                    note_id: voice_id.unwrap_or(-1),
+                    port_index: 0,
+                    channel: channel as i16,
+                    key: note as i16,
+                    value: tuning as f64,
+                };
+
+                clap_call! { out=>try_push(out, &event.header) }
+            }
+            NoteEvent::PolyVibrato {
+                timing: _,
+                voice_id,
+                channel,
+                note,
+                vibrato,
+            } if P::MIDI_OUTPUT >= MidiConfig::Basic => {
+                let event = clap_event_note_expression {
+                    header: clap_event_header {
+                        size: mem::size_of::<clap_event_note_expression>() as u32,
+                        time,
+                        space_id: CLAP_CORE_EVENT_SPACE_ID,
+                        type_: CLAP_EVENT_NOTE_EXPRESSION,
+                        flags: 0,
+                    },
+                    expression_id: CLAP_NOTE_EXPRESSION_VIBRATO,
+                    note_id: voice_id.unwrap_or(-1),
+                    port_index: 0,
+                    channel: channel as i16,
+                    key: note as i16,
+                    value: vibrato as f64,
+                };
+
+                clap_call! { out=>try_push(out, &event.header) }
+            }
+            NoteEvent::PolyExpression {
+                timing: _,
+                voice_id,
+                channel,
+                note,
+                expression,
+            } if P::MIDI_OUTPUT >= MidiConfig::Basic => {
+                let event = clap_event_note_expression {
+                    header: clap_event_header {
+                        size: mem::size_of::<clap_event_note_expression>() as u32,
+                        time,
+                        space_id: CLAP_CORE_EVENT_SPACE_ID,
+                        type_: CLAP_EVENT_NOTE_EXPRESSION,
+                        flags: 0,
+                    },
+                    expression_id: CLAP_NOTE_EXPRESSION_EXPRESSION,
+                    note_id: voice_id.unwrap_or(-1),
+                    port_index: 0,
+                    channel: channel as i16,
+                    key: note as i16,
+                    value: expression as f64,
+                };
+
+                clap_call! { out=>try_push(out, &event.header) }
+            }
+            NoteEvent::PolyBrightness {
+                timing: _,
+                voice_id,
+                channel,
+                note,
+                brightness,
+            } if P::MIDI_OUTPUT >= MidiConfig::Basic => {
+                let event = clap_event_note_expression {
+                    header: clap_event_header {
+                        size: mem::size_of::<clap_event_note_expression>() as u32,
+                        time,
+                        space_id: CLAP_CORE_EVENT_SPACE_ID,
+                        type_: CLAP_EVENT_NOTE_EXPRESSION,
+                        flags: 0,
+                    },
+                    expression_id: CLAP_NOTE_EXPRESSION_BRIGHTNESS,
+                    note_id: voice_id.unwrap_or(-1),
+                    port_index: 0,
+                    channel: channel as i16,
+                    key: note as i16,
+                    value: brightness as f64,
+                };
+
+                clap_call! { out=>try_push(out, &event.header) }
+            }
+            midi_event @ (NoteEvent::MidiChannelPressure { .. }
+            | NoteEvent::MidiPitchBend { .. }
+            | NoteEvent::MidiCC { .. }
+            | NoteEvent::MidiProgramChange { .. })
+                if P::MIDI_OUTPUT >= MidiConfig::MidiCCs =>
+            {
+                // NIH-plug already includes MIDI conversion functions, so we'll reuse those for
+                // the MIDI events
+                let midi_data = match midi_event.as_midi() {
+                    Some(MidiResult::Basic(midi_data)) => midi_data,
+                    Some(MidiResult::SysEx(_, _)) => unreachable!(
+                        "Basic MIDI event read as SysEx, something's gone horribly wrong"
                     ),
-                    space_id: CLAP_CORE_EVENT_SPACE_ID,
-                    type_: CLAP_EVENT_PARAM_VALUE,
-                    flags: CLAP_EVENT_DONT_RECORD,
-                },
-                param_id: change.hash,
-                cookie: std::ptr::null_mut(),
-                port_index: -1,
-                note_id: -1,
-                channel: -1,
-                key: -1,
-                value: f64::from(change.normalized) * steps,
-            };
-            let push_successful = clap_call! { out=>try_push(out, &event.header) };
-            nih_debug_assert!(push_successful);
-        }
-        own.clear();
-        drop(own);
+                    None => unreachable!("Missing MIDI conversion for MIDI event"),
+                };
 
-        // Also send all note events generated by the plugin
-        let mut output_events = self.output_events.borrow_mut();
-        while let Some(event) = output_events.pop_front() {
-            // Out of bounds events are clamped to the buffer's size
-            let time = clamp_output_event_timing(
-                event.timing() + current_sample_idx as u32,
-                total_buffer_len as u32,
-            );
+                let event = clap_event_midi {
+                    header: clap_event_header {
+                        size: mem::size_of::<clap_event_midi>() as u32,
+                        time,
+                        space_id: CLAP_CORE_EVENT_SPACE_ID,
+                        type_: CLAP_EVENT_MIDI,
+                        flags: 0,
+                    },
+                    port_index: 0,
+                    data: midi_data,
+                };
 
-            let push_successful = match event {
-                NoteEvent::NoteOn {
-                    timing: _,
-                    voice_id,
-                    channel,
-                    note,
-                    velocity,
-                } if P::MIDI_OUTPUT >= MidiConfig::Basic => {
-                    let event = clap_event_note {
-                        header: clap_event_header {
-                            size: mem::size_of::<clap_event_note>() as u32,
-                            time,
-                            space_id: CLAP_CORE_EVENT_SPACE_ID,
-                            type_: CLAP_EVENT_NOTE_ON,
-                            // We don't have a way to denote live events
-                            flags: 0,
-                        },
-                        note_id: voice_id.unwrap_or(-1),
-                        port_index: 0,
-                        channel: channel as i16,
-                        key: note as i16,
-                        velocity: velocity as f64,
-                    };
+                clap_call! { out=>try_push(out, &event.header) }
+            }
+            NoteEvent::MidiSysEx { timing: _, message } if P::MIDI_OUTPUT >= MidiConfig::Basic => {
+                // SysEx is supported on the basic MIDI config so this is separate
+                let (padded_sysex_buffer, length) = message.to_buffer();
+                let padded_sysex_buffer = padded_sysex_buffer.borrow();
+                nih_debug_assert!(padded_sysex_buffer.len() >= length);
+                let sysex_buffer = &padded_sysex_buffer[..length];
 
-                    clap_call! { out=>try_push(out, &event.header) }
-                }
-                NoteEvent::NoteOff {
-                    timing: _,
-                    voice_id,
-                    channel,
-                    note,
-                    velocity,
-                } if P::MIDI_OUTPUT >= MidiConfig::Basic => {
-                    let event = clap_event_note {
-                        header: clap_event_header {
-                            size: mem::size_of::<clap_event_note>() as u32,
-                            time,
-                            space_id: CLAP_CORE_EVENT_SPACE_ID,
-                            type_: CLAP_EVENT_NOTE_OFF,
-                            flags: 0,
-                        },
-                        note_id: voice_id.unwrap_or(-1),
-                        port_index: 0,
-                        channel: channel as i16,
-                        key: note as i16,
-                        velocity: velocity as f64,
-                    };
+                let event = clap_event_midi_sysex {
+                    header: clap_event_header {
+                        size: mem::size_of::<clap_event_midi_sysex>() as u32,
+                        time,
+                        space_id: CLAP_CORE_EVENT_SPACE_ID,
+                        type_: CLAP_EVENT_MIDI_SYSEX,
+                        flags: 0,
+                    },
+                    port_index: 0,
+                    // The host _should_ be making a copy of the data if it accepts the event. Should...
+                    buffer: sysex_buffer.as_ptr(),
+                    size: sysex_buffer.len() as u32,
+                };
 
-                    clap_call! { out=>try_push(out, &event.header) }
-                }
-                // NOTE: This is gated behind `P::MIDI_INPUT`, because this is a merely a hint event
-                //       for the host. It is not output to any other plugin or device.
-                NoteEvent::VoiceTerminated {
-                    timing: _,
-                    voice_id,
-                    channel,
-                    note,
-                } if P::MIDI_INPUT >= MidiConfig::Basic => {
-                    let event = clap_event_note {
-                        header: clap_event_header {
-                            size: mem::size_of::<clap_event_note>() as u32,
-                            time,
-                            space_id: CLAP_CORE_EVENT_SPACE_ID,
-                            type_: CLAP_EVENT_NOTE_END,
-                            flags: 0,
-                        },
-                        note_id: voice_id.unwrap_or(-1),
-                        port_index: 0,
-                        channel: channel as i16,
-                        key: note as i16,
-                        velocity: 0.0,
-                    };
+                clap_call! { out=>try_push(out, &event.header) }
+            }
+            _ => {
+                nih_debug_assert_failure!(
+                    "Invalid output event for the current MIDI_OUTPUT setting"
+                );
+                return false;
+            }
+        };
 
-                    clap_call! { out=>try_push(out, &event.header) }
-                }
-                NoteEvent::PolyPressure {
-                    timing: _,
-                    voice_id,
-                    channel,
-                    note,
-                    pressure,
-                } if P::MIDI_OUTPUT >= MidiConfig::Basic => {
-                    let event = clap_event_note_expression {
-                        header: clap_event_header {
-                            size: mem::size_of::<clap_event_note_expression>() as u32,
-                            time,
-                            space_id: CLAP_CORE_EVENT_SPACE_ID,
-                            type_: CLAP_EVENT_NOTE_EXPRESSION,
-                            flags: 0,
-                        },
-                        expression_id: CLAP_NOTE_EXPRESSION_PRESSURE,
-                        note_id: voice_id.unwrap_or(-1),
-                        port_index: 0,
-                        channel: channel as i16,
-                        key: note as i16,
-                        value: pressure as f64,
-                    };
-
-                    clap_call! { out=>try_push(out, &event.header) }
-                }
-                NoteEvent::PolyVolume {
-                    timing: _,
-                    voice_id,
-                    channel,
-                    note,
-                    gain,
-                } if P::MIDI_OUTPUT >= MidiConfig::Basic => {
-                    let event = clap_event_note_expression {
-                        header: clap_event_header {
-                            size: mem::size_of::<clap_event_note_expression>() as u32,
-                            time,
-                            space_id: CLAP_CORE_EVENT_SPACE_ID,
-                            type_: CLAP_EVENT_NOTE_EXPRESSION,
-                            flags: 0,
-                        },
-                        expression_id: CLAP_NOTE_EXPRESSION_VOLUME,
-                        note_id: voice_id.unwrap_or(-1),
-                        port_index: 0,
-                        channel: channel as i16,
-                        key: note as i16,
-                        value: gain as f64,
-                    };
-
-                    clap_call! { out=>try_push(out, &event.header) }
-                }
-                NoteEvent::PolyPan {
-                    timing: _,
-                    voice_id,
-                    channel,
-                    note,
-                    pan,
-                } if P::MIDI_OUTPUT >= MidiConfig::Basic => {
-                    let event = clap_event_note_expression {
-                        header: clap_event_header {
-                            size: mem::size_of::<clap_event_note_expression>() as u32,
-                            time,
-                            space_id: CLAP_CORE_EVENT_SPACE_ID,
-                            type_: CLAP_EVENT_NOTE_EXPRESSION,
-                            flags: 0,
-                        },
-                        expression_id: CLAP_NOTE_EXPRESSION_PAN,
-                        note_id: voice_id.unwrap_or(-1),
-                        port_index: 0,
-                        channel: channel as i16,
-                        key: note as i16,
-                        value: (pan as f64 + 1.0) / 2.0,
-                    };
-
-                    clap_call! { out=>try_push(out, &event.header) }
-                }
-                NoteEvent::PolyTuning {
-                    timing: _,
-                    voice_id,
-                    channel,
-                    note,
-                    tuning,
-                } if P::MIDI_OUTPUT >= MidiConfig::Basic => {
-                    let event = clap_event_note_expression {
-                        header: clap_event_header {
-                            size: mem::size_of::<clap_event_note_expression>() as u32,
-                            time,
-                            space_id: CLAP_CORE_EVENT_SPACE_ID,
-                            type_: CLAP_EVENT_NOTE_EXPRESSION,
-                            flags: 0,
-                        },
-                        expression_id: CLAP_NOTE_EXPRESSION_TUNING,
-                        note_id: voice_id.unwrap_or(-1),
-                        port_index: 0,
-                        channel: channel as i16,
-                        key: note as i16,
-                        value: tuning as f64,
-                    };
-
-                    clap_call! { out=>try_push(out, &event.header) }
-                }
-                NoteEvent::PolyVibrato {
-                    timing: _,
-                    voice_id,
-                    channel,
-                    note,
-                    vibrato,
-                } if P::MIDI_OUTPUT >= MidiConfig::Basic => {
-                    let event = clap_event_note_expression {
-                        header: clap_event_header {
-                            size: mem::size_of::<clap_event_note_expression>() as u32,
-                            time,
-                            space_id: CLAP_CORE_EVENT_SPACE_ID,
-                            type_: CLAP_EVENT_NOTE_EXPRESSION,
-                            flags: 0,
-                        },
-                        expression_id: CLAP_NOTE_EXPRESSION_VIBRATO,
-                        note_id: voice_id.unwrap_or(-1),
-                        port_index: 0,
-                        channel: channel as i16,
-                        key: note as i16,
-                        value: vibrato as f64,
-                    };
-
-                    clap_call! { out=>try_push(out, &event.header) }
-                }
-                NoteEvent::PolyExpression {
-                    timing: _,
-                    voice_id,
-                    channel,
-                    note,
-                    expression,
-                } if P::MIDI_OUTPUT >= MidiConfig::Basic => {
-                    let event = clap_event_note_expression {
-                        header: clap_event_header {
-                            size: mem::size_of::<clap_event_note_expression>() as u32,
-                            time,
-                            space_id: CLAP_CORE_EVENT_SPACE_ID,
-                            type_: CLAP_EVENT_NOTE_EXPRESSION,
-                            flags: 0,
-                        },
-                        expression_id: CLAP_NOTE_EXPRESSION_EXPRESSION,
-                        note_id: voice_id.unwrap_or(-1),
-                        port_index: 0,
-                        channel: channel as i16,
-                        key: note as i16,
-                        value: expression as f64,
-                    };
-
-                    clap_call! { out=>try_push(out, &event.header) }
-                }
-                NoteEvent::PolyBrightness {
-                    timing: _,
-                    voice_id,
-                    channel,
-                    note,
-                    brightness,
-                } if P::MIDI_OUTPUT >= MidiConfig::Basic => {
-                    let event = clap_event_note_expression {
-                        header: clap_event_header {
-                            size: mem::size_of::<clap_event_note_expression>() as u32,
-                            time,
-                            space_id: CLAP_CORE_EVENT_SPACE_ID,
-                            type_: CLAP_EVENT_NOTE_EXPRESSION,
-                            flags: 0,
-                        },
-                        expression_id: CLAP_NOTE_EXPRESSION_BRIGHTNESS,
-                        note_id: voice_id.unwrap_or(-1),
-                        port_index: 0,
-                        channel: channel as i16,
-                        key: note as i16,
-                        value: brightness as f64,
-                    };
-
-                    clap_call! { out=>try_push(out, &event.header) }
-                }
-                midi_event @ (NoteEvent::MidiChannelPressure { .. }
-                | NoteEvent::MidiPitchBend { .. }
-                | NoteEvent::MidiCC { .. }
-                | NoteEvent::MidiProgramChange { .. })
-                    if P::MIDI_OUTPUT >= MidiConfig::MidiCCs =>
-                {
-                    // NIH-plug already includes MIDI conversion functions, so we'll reuse those for
-                    // the MIDI events
-                    let midi_data = match midi_event.as_midi() {
-                        Some(MidiResult::Basic(midi_data)) => midi_data,
-                        Some(MidiResult::SysEx(_, _)) => unreachable!(
-                            "Basic MIDI event read as SysEx, something's gone horribly wrong"
-                        ),
-                        None => unreachable!("Missing MIDI conversion for MIDI event"),
-                    };
-
-                    let event = clap_event_midi {
-                        header: clap_event_header {
-                            size: mem::size_of::<clap_event_midi>() as u32,
-                            time,
-                            space_id: CLAP_CORE_EVENT_SPACE_ID,
-                            type_: CLAP_EVENT_MIDI,
-                            flags: 0,
-                        },
-                        port_index: 0,
-                        data: midi_data,
-                    };
-
-                    clap_call! { out=>try_push(out, &event.header) }
-                }
-                NoteEvent::MidiSysEx { timing: _, message }
-                    if P::MIDI_OUTPUT >= MidiConfig::Basic =>
-                {
-                    // SysEx is supported on the basic MIDI config so this is separate
-                    let (padded_sysex_buffer, length) = message.to_buffer();
-                    let padded_sysex_buffer = padded_sysex_buffer.borrow();
-                    nih_debug_assert!(padded_sysex_buffer.len() >= length);
-                    let sysex_buffer = &padded_sysex_buffer[..length];
-
-                    let event = clap_event_midi_sysex {
-                        header: clap_event_header {
-                            size: mem::size_of::<clap_event_midi_sysex>() as u32,
-                            time,
-                            space_id: CLAP_CORE_EVENT_SPACE_ID,
-                            type_: CLAP_EVENT_MIDI_SYSEX,
-                            flags: 0,
-                        },
-                        port_index: 0,
-                        // The host _should_ be making a copy of the data if it accepts the event. Should...
-                        buffer: sysex_buffer.as_ptr(),
-                        size: sysex_buffer.len() as u32,
-                    };
-
-                    clap_call! { out=>try_push(out, &event.header) }
-                }
-                _ => {
-                    nih_debug_assert_failure!(
-                        "Invalid output event for the current MIDI_OUTPUT setting"
-                    );
-                    continue;
-                }
-            };
-
-            nih_debug_assert!(push_successful, "Could not send note event");
-        }
+        nih_debug_assert!(push_successful, "Could not send note event");
+        true
     }
 
     #[inline]
@@ -1564,38 +1639,23 @@ impl<P: ClapPlugin> Wrapper<P> {
         value.is_finite() && (value as f32).is_finite()
     }
 
-    /// Handle an incoming CLAP event. The sample index is provided to support block splitting for
-    /// sample accurate automation. [`input_events`][Self::input_events] must be cleared at the
-    /// start of each process block.
-    ///
-    /// To save on mutex operations when handing MIDI events, the lock guard for the input events
-    /// need to be passed into this function.
-    ///
-    /// If the event was a transport event and the `transport_info` argument is not `None`, then the
-    /// pointer will be changed to point to the transport information from this event.
+    /// Apply wrapper-level side effects (monophonic parameter updates and transport changes) for a
+    /// single incoming CLAP event. Note, MIDI, expression, and polyphonic modulation events are
+    /// decoded lazily in [`decode_in_note_event()`][Self::decode_in_note_event()] when the plugin
+    /// calls `ProcessContext::next_event()`.
     ///
     /// # Safety
     ///
-    /// `in_` must contain only pointers to valid data (Clippy insists on there being a safety
-    /// section here).
-    pub unsafe fn handle_in_event(
+    /// `event` must be null or point to a valid CLAP event header and payload.
+    unsafe fn apply_in_event(
         &self,
         event: *const clap_event_header,
-        input_events: &mut AtomicRefMut<VecDeque<PluginNoteEvent<P>>>,
-        transport_info: Option<&mut *const clap_event_transport>,
-        current_sample_idx: usize,
-        total_buffer_len: usize,
+        transport_info: Option<(&mut (*const clap_event_transport, usize), usize)>,
     ) {
         if event.is_null() {
             return;
         }
         let raw_event = &*event;
-
-        // Out of bounds events are clamped to the buffer's size
-        let timing = clamp_input_event_timing(
-            raw_event.time.saturating_sub(current_sample_idx as u32),
-            total_buffer_len as u32,
-        );
 
         match (raw_event.space_id, raw_event.type_) {
             (CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_PARAM_VALUE) => {
@@ -1608,27 +1668,6 @@ impl<P: ClapPlugin> Wrapper<P> {
                     ClapParamUpdate::PlainValueSet(event.value),
                     self.current_buffer_config.load().map(|c| c.sample_rate),
                 );
-
-                // If the parameter supports polyphonic modulation, then the plugin needs to be
-                // informed that the parameter has been monophonically automated. This allows the
-                // plugin to update all of its polyphonic modulation values, since polyphonic
-                // modulation acts as an offset to the monophonic value.
-                if let Some(poly_modulation_id) = self.poly_mod_ids_by_hash.get(&event.param_id) {
-                    // The modulation offset needs to be normalized to account for modulated
-                    // integer or enum parameters
-                    let param_ptr = self.param_by_hash[&event.param_id];
-                    let normalized_value =
-                        event.value as f32 / param_ptr.step_count().unwrap_or(1) as f32;
-                    if !normalized_value.is_finite() {
-                        return;
-                    }
-
-                    input_events.push_back(NoteEvent::MonoAutomation {
-                        timing,
-                        poly_modulation_id: *poly_modulation_id,
-                        normalized_value,
-                    });
-                }
             }
             (CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_PARAM_MOD) => {
                 if !Self::is_finite_param_mod_event(event) {
@@ -1637,34 +1676,14 @@ impl<P: ClapPlugin> Wrapper<P> {
                 let event = &*(event as *const clap_event_param_mod);
 
                 if event.note_id != -1 && P::MIDI_INPUT >= MidiConfig::Basic {
-                    match self.poly_mod_ids_by_hash.get(&event.param_id) {
-                        Some(poly_modulation_id) => {
-                            // The modulation offset needs to be normalized to account for modulated
-                            // integer or enum parameters
-                            let param_ptr = self.param_by_hash[&event.param_id];
-                            let normalized_offset =
-                                event.amount as f32 / param_ptr.step_count().unwrap_or(1) as f32;
-                            if !normalized_offset.is_finite() {
-                                return;
-                            }
-
-                            // The host may also add key and channel information here, but it may
-                            // also pass -1. So not having that information here at all seems like
-                            // the safest choice.
-                            input_events.push_back(NoteEvent::PolyModulation {
-                                timing,
-                                voice_id: event.note_id,
-                                poly_modulation_id: *poly_modulation_id,
-                                normalized_offset,
-                            });
-
-                            return;
-                        }
-                        None => nih_debug_assert_failure!(
-                            "Polyphonic modulation sent for a parameter without a poly modulation \
-                             ID"
-                        ),
+                    if self.poly_mod_ids_by_hash.contains_key(&event.param_id) {
+                        // Polyphonic modulation is delivered lazily as `NoteEvent::PolyModulation`
+                        // without modifying the monophonic parameter modulation offset.
+                        return;
                     }
+                    nih_debug_assert_failure!(
+                        "Polyphonic modulation sent for a parameter without a poly modulation ID"
+                    );
                 }
 
                 self.update_plain_value_by_hash(
@@ -1675,168 +1694,225 @@ impl<P: ClapPlugin> Wrapper<P> {
             }
             (CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_TRANSPORT) => {
                 let event = &*(event as *const clap_event_transport);
-                if let Some(transport_info) = transport_info {
-                    *transport_info = event;
+                if let Some((transport_info, last_valid_sample)) = transport_info {
+                    *transport_info = (event, (raw_event.time as usize).min(last_valid_sample));
                 }
             }
-            (CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_NOTE_ON) => {
-                if P::MIDI_INPUT >= MidiConfig::Basic {
-                    let event = &*(event as *const clap_event_note);
-                    input_events.push_back(NoteEvent::NoteOn {
-                        // When splitting up the buffer for sample accurate automation all events
-                        // should be relative to the block
+            (
+                CLAP_CORE_EVENT_SPACE_ID,
+                CLAP_EVENT_NOTE_ON
+                | CLAP_EVENT_NOTE_OFF
+                | CLAP_EVENT_NOTE_CHOKE
+                | CLAP_EVENT_NOTE_EXPRESSION
+                | CLAP_EVENT_MIDI
+                | CLAP_EVENT_MIDI_SYSEX,
+            ) => (),
+            _ => {
+                nih_trace!(
+                    "Unhandled CLAP event type {} for namespace {}",
+                    raw_event.type_,
+                    raw_event.space_id
+                );
+            }
+        }
+    }
+
+    /// Lazily decode a single incoming CLAP event into a [`PluginNoteEvent`] without buffering or
+    /// heap allocation. Parameter and transport side effects have already been applied by
+    /// [`handle_in_events_until()`][Self::handle_in_events_until()].
+    ///
+    /// # Safety
+    ///
+    /// `event` must be null or point to a valid CLAP event header and payload.
+    pub(crate) unsafe fn decode_in_note_event(
+        &self,
+        event: *const clap_event_header,
+        current_sample_idx: usize,
+        total_buffer_len: usize,
+    ) -> Option<PluginNoteEvent<P>> {
+        if event.is_null() {
+            return None;
+        }
+        let raw_event = &*event;
+
+        // Out of bounds events are clamped to the buffer's size
+        let timing = clamp_input_event_timing(
+            raw_event.time.saturating_sub(current_sample_idx as u32),
+            total_buffer_len as u32,
+        );
+
+        match (raw_event.space_id, raw_event.type_) {
+            (CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_PARAM_VALUE) => {
+                if !Self::is_finite_param_value_event(event) {
+                    return None;
+                }
+                let event = &*(event as *const clap_event_param_value);
+
+                // If the parameter supports polyphonic modulation, inform the plugin that the
+                // parameter has been monophonically automated so voices can update their offsets.
+                let poly_modulation_id = *self.poly_mod_ids_by_hash.get(&event.param_id)?;
+                let param_ptr = self.param_by_hash[&event.param_id];
+                let normalized_value =
+                    event.value as f32 / param_ptr.step_count().unwrap_or(1) as f32;
+                if !normalized_value.is_finite() {
+                    return None;
+                }
+
+                Some(NoteEvent::MonoAutomation {
+                    timing,
+                    poly_modulation_id,
+                    normalized_value,
+                })
+            }
+            (CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_PARAM_MOD) => {
+                if P::MIDI_INPUT < MidiConfig::Basic || !Self::is_finite_param_mod_event(event) {
+                    return None;
+                }
+                let event = &*(event as *const clap_event_param_mod);
+                if event.note_id == -1 {
+                    return None;
+                }
+
+                let poly_modulation_id = *self.poly_mod_ids_by_hash.get(&event.param_id)?;
+                let param_ptr = self.param_by_hash[&event.param_id];
+                let normalized_offset =
+                    event.amount as f32 / param_ptr.step_count().unwrap_or(1) as f32;
+                if !normalized_offset.is_finite() {
+                    return None;
+                }
+
+                // The host may also add key and channel information here, but it may also pass -1.
+                // So not having that information here at all seems like the safest choice.
+                Some(NoteEvent::PolyModulation {
+                    timing,
+                    voice_id: event.note_id,
+                    poly_modulation_id,
+                    normalized_offset,
+                })
+            }
+            (CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_NOTE_ON)
+                if P::MIDI_INPUT >= MidiConfig::Basic =>
+            {
+                let event = &*(event as *const clap_event_note);
+                Some(NoteEvent::NoteOn {
+                    // When splitting up the buffer for sample accurate automation all events
+                    // should be relative to the block
+                    timing,
+                    voice_id: if event.note_id != -1 {
+                        Some(event.note_id)
+                    } else {
+                        None
+                    },
+                    channel: event.channel as u8,
+                    note: event.key as u8,
+                    velocity: event.velocity as f32,
+                })
+            }
+            (CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_NOTE_OFF)
+                if P::MIDI_INPUT >= MidiConfig::Basic =>
+            {
+                let event = &*(event as *const clap_event_note);
+                Some(NoteEvent::NoteOff {
+                    timing,
+                    voice_id: if event.note_id != -1 {
+                        Some(event.note_id)
+                    } else {
+                        None
+                    },
+                    channel: event.channel as u8,
+                    note: event.key as u8,
+                    velocity: event.velocity as f32,
+                })
+            }
+            (CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_NOTE_CHOKE)
+                if P::MIDI_INPUT >= MidiConfig::Basic =>
+            {
+                let event = &*(event as *const clap_event_note);
+                Some(NoteEvent::Choke {
+                    timing,
+                    voice_id: if event.note_id != -1 {
+                        Some(event.note_id)
+                    } else {
+                        None
+                    },
+                    // FIXME: These values are also allowed to be -1, we need to support that
+                    channel: event.channel as u8,
+                    note: event.key as u8,
+                })
+            }
+            (CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_NOTE_EXPRESSION)
+                if P::MIDI_INPUT >= MidiConfig::Basic =>
+            {
+                if !Self::is_finite_note_expression_event(event) {
+                    return None;
+                }
+                let event = &*(event as *const clap_event_note_expression);
+                let voice_id = if event.note_id != -1 {
+                    Some(event.note_id)
+                } else {
+                    None
+                };
+                match event.expression_id {
+                    CLAP_NOTE_EXPRESSION_PRESSURE => Some(NoteEvent::PolyPressure {
                         timing,
-                        voice_id: if event.note_id != -1 {
-                            Some(event.note_id)
-                        } else {
-                            None
-                        },
+                        voice_id,
                         channel: event.channel as u8,
                         note: event.key as u8,
-                        velocity: event.velocity as f32,
-                    });
-                }
-            }
-            (CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_NOTE_OFF) => {
-                if P::MIDI_INPUT >= MidiConfig::Basic {
-                    let event = &*(event as *const clap_event_note);
-                    input_events.push_back(NoteEvent::NoteOff {
+                        pressure: event.value as f32,
+                    }),
+                    CLAP_NOTE_EXPRESSION_VOLUME => Some(NoteEvent::PolyVolume {
                         timing,
-                        voice_id: if event.note_id != -1 {
-                            Some(event.note_id)
-                        } else {
-                            None
-                        },
+                        voice_id,
                         channel: event.channel as u8,
                         note: event.key as u8,
-                        velocity: event.velocity as f32,
-                    });
-                }
-            }
-            (CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_NOTE_CHOKE) => {
-                if P::MIDI_INPUT >= MidiConfig::Basic {
-                    let event = &*(event as *const clap_event_note);
-                    input_events.push_back(NoteEvent::Choke {
+                        gain: event.value as f32,
+                    }),
+                    CLAP_NOTE_EXPRESSION_PAN => Some(NoteEvent::PolyPan {
                         timing,
-                        voice_id: if event.note_id != -1 {
-                            Some(event.note_id)
-                        } else {
-                            None
-                        },
-                        // FIXME: These values are also allowed to be -1, we need to support that
+                        voice_id,
                         channel: event.channel as u8,
                         note: event.key as u8,
-                    });
-                }
-            }
-            (CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_NOTE_EXPRESSION) => {
-                if P::MIDI_INPUT >= MidiConfig::Basic {
-                    if !Self::is_finite_note_expression_event(event) {
-                        return;
-                    }
-                    // TODO: Add support for the other expression types
-                    let event = &*(event as *const clap_event_note_expression);
-                    match event.expression_id {
-                        CLAP_NOTE_EXPRESSION_PRESSURE => {
-                            input_events.push_back(NoteEvent::PolyPressure {
-                                timing,
-                                voice_id: if event.note_id != -1 {
-                                    Some(event.note_id)
-                                } else {
-                                    None
-                                },
-                                channel: event.channel as u8,
-                                note: event.key as u8,
-                                pressure: event.value as f32,
-                            });
-                        }
-                        CLAP_NOTE_EXPRESSION_VOLUME => {
-                            input_events.push_back(NoteEvent::PolyVolume {
-                                timing,
-                                voice_id: if event.note_id != -1 {
-                                    Some(event.note_id)
-                                } else {
-                                    None
-                                },
-                                channel: event.channel as u8,
-                                note: event.key as u8,
-                                gain: event.value as f32,
-                            });
-                        }
-                        CLAP_NOTE_EXPRESSION_PAN => {
-                            input_events.push_back(NoteEvent::PolyPan {
-                                timing,
-                                voice_id: if event.note_id != -1 {
-                                    Some(event.note_id)
-                                } else {
-                                    None
-                                },
-                                channel: event.channel as u8,
-                                note: event.key as u8,
-                                // In CLAP this value goes from [0, 1] instead of [-1, 1]
-                                pan: (event.value as f32 * 2.0) - 1.0,
-                            });
-                        }
-                        CLAP_NOTE_EXPRESSION_TUNING => {
-                            input_events.push_back(NoteEvent::PolyTuning {
-                                timing,
-                                voice_id: if event.note_id != -1 {
-                                    Some(event.note_id)
-                                } else {
-                                    None
-                                },
-                                channel: event.channel as u8,
-                                note: event.key as u8,
-                                tuning: event.value as f32,
-                            });
-                        }
-                        CLAP_NOTE_EXPRESSION_VIBRATO => {
-                            input_events.push_back(NoteEvent::PolyVibrato {
-                                timing,
-                                voice_id: if event.note_id != -1 {
-                                    Some(event.note_id)
-                                } else {
-                                    None
-                                },
-                                channel: event.channel as u8,
-                                note: event.key as u8,
-                                vibrato: event.value as f32,
-                            });
-                        }
-                        CLAP_NOTE_EXPRESSION_EXPRESSION => {
-                            input_events.push_back(NoteEvent::PolyExpression {
-                                timing,
-                                voice_id: if event.note_id != -1 {
-                                    Some(event.note_id)
-                                } else {
-                                    None
-                                },
-                                channel: event.channel as u8,
-                                note: event.key as u8,
-                                expression: event.value as f32,
-                            });
-                        }
-                        CLAP_NOTE_EXPRESSION_BRIGHTNESS => {
-                            input_events.push_back(NoteEvent::PolyBrightness {
-                                timing,
-                                voice_id: if event.note_id != -1 {
-                                    Some(event.note_id)
-                                } else {
-                                    None
-                                },
-                                channel: event.channel as u8,
-                                note: event.key as u8,
-                                brightness: event.value as f32,
-                            });
-                        }
-                        n => nih_debug_assert_failure!("Unhandled note expression ID {}", n),
+                        // In CLAP this value goes from [0, 1] instead of [-1, 1]
+                        pan: (event.value as f32 * 2.0) - 1.0,
+                    }),
+                    CLAP_NOTE_EXPRESSION_TUNING => Some(NoteEvent::PolyTuning {
+                        timing,
+                        voice_id,
+                        channel: event.channel as u8,
+                        note: event.key as u8,
+                        tuning: event.value as f32,
+                    }),
+                    CLAP_NOTE_EXPRESSION_VIBRATO => Some(NoteEvent::PolyVibrato {
+                        timing,
+                        voice_id,
+                        channel: event.channel as u8,
+                        note: event.key as u8,
+                        vibrato: event.value as f32,
+                    }),
+                    CLAP_NOTE_EXPRESSION_EXPRESSION => Some(NoteEvent::PolyExpression {
+                        timing,
+                        voice_id,
+                        channel: event.channel as u8,
+                        note: event.key as u8,
+                        expression: event.value as f32,
+                    }),
+                    CLAP_NOTE_EXPRESSION_BRIGHTNESS => Some(NoteEvent::PolyBrightness {
+                        timing,
+                        voice_id,
+                        channel: event.channel as u8,
+                        note: event.key as u8,
+                        brightness: event.value as f32,
+                    }),
+                    n => {
+                        nih_debug_assert_failure!("Unhandled note expression ID {}", n);
+                        None
                     }
                 }
             }
             (CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_MIDI) => {
                 // In the Basic note port type, we'll still handle note on, note off, and polyphonic
-                // pressure events if the host sents us those. But we'll throw away any other MIDI
-                // messages to stay consistent with the VST3 wrapper.
+                // pressure events if the host sends us those. But we'll throw away any other MIDI
+                // messages to stay consistent with the Basic MIDI config.
                 let event = &*(event as *const clap_event_midi);
 
                 match NoteEvent::from_midi(timing, &event.data) {
@@ -1844,15 +1920,14 @@ impl<P: ClapPlugin> Wrapper<P> {
                         note_event @ (NoteEvent::NoteOn { .. }
                         | NoteEvent::NoteOff { .. }
                         | NoteEvent::PolyPressure { .. }),
-                    ) if P::MIDI_INPUT >= MidiConfig::Basic => {
-                        input_events.push_back(note_event);
+                    ) if P::MIDI_INPUT >= MidiConfig::Basic => Some(note_event),
+                    Ok(note_event) if P::MIDI_INPUT >= MidiConfig::MidiCCs => Some(note_event),
+                    Ok(_) => None,
+                    Err(n) => {
+                        nih_debug_assert_failure!("Unhandled MIDI message type {}", n);
+                        None
                     }
-                    Ok(note_event) if P::MIDI_INPUT >= MidiConfig::MidiCCs => {
-                        input_events.push_back(note_event);
-                    }
-                    Ok(_) => (),
-                    Err(n) => nih_debug_assert_failure!("Unhandled MIDI message type {}", n),
-                };
+                }
             }
             (CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_MIDI_SYSEX)
                 if P::MIDI_INPUT >= MidiConfig::Basic =>
@@ -1863,17 +1938,9 @@ impl<P: ClapPlugin> Wrapper<P> {
                 // necessarily an error
                 assert!(!event.buffer.is_null());
                 let sysex_buffer = std::slice::from_raw_parts(event.buffer, event.size as usize);
-                if let Ok(note_event) = NoteEvent::from_midi(timing, sysex_buffer) {
-                    input_events.push_back(note_event);
-                };
+                NoteEvent::from_midi(timing, sysex_buffer).ok()
             }
-            _ => {
-                nih_trace!(
-                    "Unhandled CLAP event type {} for namespace {}",
-                    raw_event.type_,
-                    raw_event.space_id
-                );
-            }
+            _ => None,
         }
     }
 
@@ -1897,6 +1964,15 @@ impl<P: ClapPlugin> Wrapper<P> {
         // between a process call and the host disabling the plugin
         loop {
             if self.is_processing.load(Ordering::SeqCst) {
+                struct PendingStateGuard<'a>(&'a AtomicUsize);
+                impl Drop for PendingStateGuard<'_> {
+                    fn drop(&mut self) {
+                        self.0.fetch_sub(1, Ordering::Release);
+                    }
+                }
+                self.pending_state_updates.fetch_add(1, Ordering::SeqCst);
+                let _pending_guard = PendingStateGuard(&self.pending_state_updates);
+
                 // If the plugin is currently processing audio, then we'll perform the restore
                 // operation at the end of the audio call. This involves sending the state to the
                 // audio thread, having the audio thread handle the state restore at the very end of
@@ -2196,12 +2272,21 @@ impl<P: ClapPlugin> Wrapper<P> {
             let mut event_start_idx = 0;
 
             // The host may send new transport information as an event. In that case we'll also
-            // split the buffer.
-            let mut transport_info = process.transport;
+            // split the buffer and record the event's sample offset so subsequent sub-blocks
+            // advance transport time relative to the latest transport event rather than frame 0.
+            let mut transport_info = (process.transport, 0usize);
+
+            // Track monotonic output sequencing and timestamp floor across sub-blocks and any
+            // mid-sub-block staging flushes.
+            let mut next_output_seq: u64 = 0;
+            let mut min_output_time: u32 = 0;
+            wrapper.staged_output_events.borrow_mut().clear();
 
             let result = loop {
+                let mut event_end_idx = event_start_idx as u32;
+                let mut next_event_start_idx = event_start_idx;
                 if !process.in_events.is_null() {
-                    let split_result = wrapper.handle_in_events_until(
+                    let (scan_end_idx, split_result) = wrapper.handle_in_events_until(
                         &*process.in_events,
                         &mut transport_info,
                         block_start,
@@ -2245,6 +2330,7 @@ impl<P: ClapPlugin> Wrapper<P> {
                             }
                         },
                     );
+                    event_end_idx = scan_end_idx;
 
                     // If there are any parameter changes after `block_start` and sample
                     // accurate automation is enabled or the host sends new transport
@@ -2252,10 +2338,29 @@ impl<P: ClapPlugin> Wrapper<P> {
                     // process all audio until the end of the buffer.
                     match split_result {
                         Some((next_param_change_sample_idx, next_param_change_event_idx)) => {
-                            block_end = next_param_change_sample_idx;
-                            event_start_idx = next_param_change_event_idx;
+                            block_end =
+                                next_param_change_sample_idx.clamp(block_start, total_buffer_len);
+                            next_event_start_idx = next_param_change_event_idx;
                         }
-                        None => block_end = total_buffer_len,
+                        None => {
+                            block_end = total_buffer_len;
+                            next_event_start_idx = event_end_idx as usize;
+                        }
+                    }
+                }
+
+                // Flush queued GUI parameter changes at `block_start` (floored by
+                // `min_output_time`) before `plugin.process()` stages and flushes note and
+                // plugin-authored parameter events for this sub-block.
+                let out_events = (!process.out_events.is_null()).then(|| &*process.out_events);
+                if let Some(out_events) = out_events {
+                    let gui_time = clamp_output_event_timing(
+                        (block_start as u32).max(min_output_time),
+                        total_buffer_len as u32,
+                    );
+                    if !wrapper.output_parameter_events.is_empty() {
+                        wrapper.handle_out_events(out_events, gui_time as usize);
+                        min_output_time = min_output_time.max(gui_time);
                     }
                 }
 
@@ -2379,10 +2484,16 @@ impl<P: ClapPlugin> Wrapper<P> {
                     .expect("Process call without prior initialization call")
                     .sample_rate;
                 let mut transport = Transport::new(sample_rate);
-                if !transport_info.is_null() {
-                    let context = &*transport_info;
+                let (transport_ptr, transport_sample_idx) = transport_info;
+                if !transport_ptr.is_null() {
+                    let context = &*transport_ptr;
 
                     transport.playing = context.flags & CLAP_TRANSPORT_IS_PLAYING != 0;
+                    let transport_sample_offset = if transport.playing {
+                        block_start.saturating_sub(transport_sample_idx)
+                    } else {
+                        0
+                    };
                     transport.recording = context.flags & CLAP_TRANSPORT_IS_RECORDING != 0;
                     transport.preroll_active =
                         Some(context.flags & CLAP_TRANSPORT_IS_WITHIN_PRE_ROLL != 0);
@@ -2396,16 +2507,14 @@ impl<P: ClapPlugin> Wrapper<P> {
                     if context.flags & CLAP_TRANSPORT_HAS_BEATS_TIMELINE != 0 {
                         let beats = context.song_pos_beats as f64 / CLAP_BEATTIME_FACTOR as f64;
 
-                        // This is a bit messy, but we'll try to compensate for the block splitting.
-                        // We can't use the functions on the transport information object for this
-                        // because we don't have any sample information.
-                        if P::SAMPLE_ACCURATE_AUTOMATION
-                            && block_start > 0
+                        // Compensate for block splitting relative to the sample where the active
+                        // transport snapshot took effect.
+                        if transport_sample_offset > 0
                             && (context.flags & CLAP_TRANSPORT_HAS_TEMPO != 0)
                         {
                             transport.pos_beats = Some(
                                 beats
-                                    + (block_start as f64 / sample_rate as f64 / 60.0
+                                    + (transport_sample_offset as f64 / sample_rate as f64 / 60.0
                                         * context.tempo),
                             );
                         } else {
@@ -2415,19 +2524,17 @@ impl<P: ClapPlugin> Wrapper<P> {
                     if context.flags & CLAP_TRANSPORT_HAS_SECONDS_TIMELINE != 0 {
                         let seconds = context.song_pos_seconds as f64 / CLAP_SECTIME_FACTOR as f64;
 
-                        // Same here
-                        if P::SAMPLE_ACCURATE_AUTOMATION
-                            && block_start > 0
-                            && (context.flags & CLAP_TRANSPORT_HAS_TEMPO != 0)
-                        {
-                            transport.pos_seconds =
-                                Some(seconds + (block_start as f64 / sample_rate as f64));
+                        // Same here, offset from the latest transport event's sample position.
+                        if transport_sample_offset > 0 {
+                            transport.pos_seconds = Some(
+                                seconds + (transport_sample_offset as f64 / sample_rate as f64),
+                            );
                         } else {
                             transport.pos_seconds = Some(seconds);
                         }
                     }
                     // TODO: CLAP does not mention whether this is behind a flag or not
-                    if P::SAMPLE_ACCURATE_AUTOMATION && block_start > 0 {
+                    if transport_sample_offset > 0 {
                         transport.bar_start_pos_beats = match transport.bar_start_pos_beats() {
                             Some(updated) => Some(updated),
                             None => Some(context.bar_start as f64 / CLAP_BEATTIME_FACTOR as f64),
@@ -2471,8 +2578,22 @@ impl<P: ClapPlugin> Wrapper<P> {
                         inputs: buffers.aux_inputs,
                         outputs: buffers.aux_outputs,
                     };
-                    let mut context =
-                        wrapper.make_process_context(transport, !process.out_events.is_null());
+                    let input_events = (!process.in_events.is_null()).then(|| InputEventStream {
+                        in_events: &*process.in_events,
+                        next_idx: event_start_idx as u32,
+                        end_idx: event_end_idx,
+                        block_start,
+                        block_len,
+                    });
+                    let mut context = wrapper.make_process_context(
+                        transport,
+                        input_events,
+                        out_events,
+                        &mut next_output_seq,
+                        &mut min_output_time,
+                        block_start,
+                        total_buffer_len,
+                    );
                     let result = plugin.process(buffers.main_buffer, &mut aux, &mut context);
                     wrapper.last_process_status.store(result);
                     result
@@ -2483,6 +2604,7 @@ impl<P: ClapPlugin> Wrapper<P> {
                 let clap_result = match result {
                     ProcessStatus::Error(err) => {
                         nih_debug_assert_failure!("Process error: {}", err);
+                        wrapper.staged_output_events.borrow_mut().clear();
 
                         return CLAP_PROCESS_ERROR;
                     }
@@ -2491,13 +2613,15 @@ impl<P: ClapPlugin> Wrapper<P> {
                     ProcessStatus::KeepAlive => CLAP_PROCESS_CONTINUE,
                 };
 
-                // After processing audio, send all spooled events to the host. This include note
-                // events.
-                if !process.out_events.is_null() {
-                    wrapper.handle_out_events(&*process.out_events, block_start, total_buffer_len);
-                } else {
-                    // (No queue: the plugin's own changes were set, and are not told.)
-                    wrapper.own_param_changes.borrow_mut().clear();
+                // Flush staged note and own-parameter events for this sub-block in monotonic
+                // timestamp order before advancing to the next sub-block.
+                if let Some(out_events) = out_events {
+                    let mut staged = wrapper.staged_output_events.borrow_mut();
+                    wrapper.flush_staged_output_events(
+                        out_events,
+                        &mut staged,
+                        &mut min_output_time,
+                    );
                 }
 
                 // If our block ends at the end of the buffer then that means there are no more
@@ -2507,27 +2631,29 @@ impl<P: ClapPlugin> Wrapper<P> {
                     break clap_result;
                 } else {
                     block_start = block_end;
+                    event_start_idx = next_event_start_idx;
                 }
             };
 
             // After processing audio, we'll check if the editor has sent us updated plugin state.
             // We'll restore that here on the audio thread to prevent changing the values during the
             // process call and also to prevent inconsistent state when the host also wants to load
-            // plugin state.
-            // FIXME: Zero capacity channels allocate on receiving, find a better alternative that
-            //        doesn't do that
-            let updated_state = permit_alloc(|| wrapper.updated_state_receiver.try_recv());
-            if let Ok(mut state) = updated_state {
-                wrapper.set_state_inner(&mut state);
+            // plugin state. Guarding with `pending_state_updates` avoids touching the zero-capacity
+            // crossbeam channel on the hot path when no GUI state restore is in flight.
+            if wrapper.pending_state_updates.load(Ordering::Acquire) > 0 {
+                let updated_state = permit_alloc(|| wrapper.updated_state_receiver.try_recv());
+                if let Ok(mut state) = updated_state {
+                    wrapper.set_state_inner(&mut state);
 
-                // We'll pass the state object back to the GUI thread so deallocation can happen
-                // there without potentially blocking the audio thread
-                if let Err(err) = wrapper.updated_state_sender.send(state) {
-                    nih_debug_assert_failure!(
-                        "Failed to send state object back to GUI thread: {}",
-                        err
-                    );
-                };
+                    // We'll pass the state object back to the GUI thread so deallocation can happen
+                    // there without potentially blocking the audio thread
+                    if let Err(err) = wrapper.updated_state_sender.send(state) {
+                        nih_debug_assert_failure!(
+                            "Failed to send state object back to GUI thread: {}",
+                            err
+                        );
+                    };
+                }
             }
 
             result
@@ -3269,11 +3395,11 @@ impl<P: ClapPlugin> Wrapper<P> {
         let wrapper = &*((*plugin).plugin_data as *const Self);
 
         if !in_.is_null() {
-            wrapper.handle_in_events(&*in_, 0, 0);
+            wrapper.handle_in_events(&*in_);
         }
 
         if !out.is_null() {
-            wrapper.handle_out_events(&*out, 0, 0);
+            wrapper.handle_out_events(&*out, 0);
         }
     }
 

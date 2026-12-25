@@ -1243,7 +1243,7 @@ fn convert_scaled_separable_row_cache_matches_reference_on_upscale_half_and_subr
 
 #[test]
 fn raster_aet_small_wide_and_ultra_wide_tiling_preserve_strip_parity() {
-    // Exercises SMALL_TILE_W (<=256), WIDE_TILE_W (<=4096), and >4096 horizontal tiling
+    // Exercises SMALL_TILE_W (<=512), WIDE_TILE_W (<=4096), and >4096 horizontal tiling
     // fallback without external tiny-skia path dependencies.
     let color = Color::from_rgba8(180, 120, 230, 195);
     let mut full = Pixmap::new(4200, 48).expect("ultra-wide");
@@ -1266,4 +1266,330 @@ fn raster_aet_small_wide_and_ultra_wide_tiling_preserve_strip_parity() {
         );
     }
     assert_eq!(diff_pixels(&full, &tiled), 0);
+}
+
+#[test]
+fn raster_fill_poly_preserves_coincident_x_order_and_clip_top_invariance() {
+    let color = Color::from_rgba8(255, 195, 96, 255);
+    let mut base = Pixmap::new(64, 64).expect("frame");
+    base.fill(Color::BLACK);
+
+    // Opposite-winding edges coincide at x=10.5 with different top scanlines (y=8 vs y=10).
+    // Clipping below y=8..11 clamps both edges to start_sy; pixel (10,11) must stay invariant
+    // and match the base original-edge-order winding result [240, 183, 90, 255].
+    let clip_self_poly = [
+        [10.0f32, 12.0],
+        [10.0, 11.75],
+        [10.5, 10.0],
+        [10.5, 12.0],
+        [10.5, 8.0],
+        [11.0, 8.0],
+        [11.0, 12.0],
+    ];
+    let mut unclipped = base.clone();
+    raster::fill_poly_clipped(
+        &mut unclipped,
+        &clip_self_poly,
+        color,
+        Rect::new(0, 0, 64, 20),
+    );
+    let p_ref = unclipped.pixel(10, 11).expect("px");
+    assert_eq!(
+        [p_ref.red(), p_ref.green(), p_ref.blue(), p_ref.alpha()],
+        [240, 183, 90, 255]
+    );
+    for clip_top in [8, 9, 10, 11] {
+        let clip = Rect::new(0, clip_top, 64, 20);
+        let mut got = base.clone();
+        raster::fill_poly_clipped(&mut got, &clip_self_poly, color, clip);
+        assert_eq!(
+            diff_pixels_in_clip(&got, &unclipped, &base, clip),
+            0,
+            "clip_top={clip_top}"
+        );
+    }
+
+    // Shared vertical seam polygons with differing top scanlines and reversed lobe order.
+    let seam_polys: &[(&str, &[[f32; 2]])] = &[
+        (
+            "shared_vertical_seam_diff_top",
+            &[
+                [10.0, 10.75],
+                [10.5, 10.75],
+                [10.5, 15.0],
+                [10.5, 8.0],
+                [11.0, 8.0],
+                [11.0, 15.0],
+                [10.0, 15.0],
+            ],
+        ),
+        (
+            "shared_vertical_seam_rev_order",
+            &[
+                [10.5, 8.0],
+                [11.0, 8.0],
+                [11.0, 15.0],
+                [10.0, 15.0],
+                [10.0, 10.75],
+                [10.5, 10.75],
+                [10.5, 15.0],
+            ],
+        ),
+        (
+            "multi_lobe_sort_order",
+            &[
+                [10.0, 10.75],
+                [10.5, 10.75],
+                [10.5, 11.0],
+                [10.5, 5.0],
+                [11.0, 5.0],
+                [11.0, 11.0],
+                [10.5, 11.0],
+                [10.5, 15.0],
+                [10.0, 15.0],
+            ],
+        ),
+    ];
+    for &(name, poly) in seam_polys {
+        let mut full = base.clone();
+        raster::fill_poly_clipped(&mut full, poly, color, Rect::new(0, 0, 64, 64));
+        let p = full.pixel(10, 10).expect("px");
+        assert_eq!(
+            [p.red(), p.green(), p.blue(), p.alpha()],
+            [160, 122, 60, 255],
+            "{name}"
+        );
+        for clip_top in [5, 8, 10, 11] {
+            let clip = Rect::new(0, clip_top, 64, 20);
+            let mut clipped = base.clone();
+            raster::fill_poly_clipped(&mut clipped, poly, color, clip);
+            assert_eq!(
+                diff_pixels_in_clip(&clipped, &full, &base, clip),
+                0,
+                "{name} clip_top={clip_top}"
+            );
+        }
+    }
+}
+
+#[test]
+fn compact_layer_alternating_overflow_bands_and_opaque_sentinel_limits() {
+    // 1. Alternating bands: >128 disjoint (overflow), <=64 overlapping, >128 overlapping
+    // collapsing under 128, >128 disjoint + full bridge, and 72 disjoint (cached in 128 slots).
+    let mut rng = Rng(0x9182_7364);
+    let src = rng.picture(320, 84);
+    let layer = CompactLayer::new(&src);
+    let base = rng.picture(320, 84);
+    let mut dmg = Damage::new();
+    for i in (0..140i32).rev() {
+        dmg.add(Rect::new(i * 2, 4, i * 2 + 1, 18)); // >128 truly disjoint -> row_overflow
+    }
+    for i in 0..5i32 {
+        dmg.add(Rect::new(i * 45, 18, i * 45 + 70, 32)); // small overlapping band
+    }
+    for i in (0..140i32).rev() {
+        let bx = (i % 3) * 95 + (i % 11);
+        dmg.add(Rect::new(bx, 32, bx + 24, 48)); // >128 rects collapsing to 3 intervals
+    }
+    for i in 0..135i32 {
+        dmg.add(Rect::new(i * 2, 48, i * 2 + 1, 62));
+    }
+    dmg.add(Rect::new(0, 48, 320, 62)); // full bridge after overflow
+    for i in (0..72i32).rev() {
+        dmg.add(Rect::new(i * 4, 62, i * 4 + 2, 80)); // 72 disjoint -> fits in 128-slot cache
+    }
+
+    let mut got = base.clone();
+    layer.over_damage(&mut got, (0, 0), &dmg);
+    let mut want = base.clone();
+    for y in 0..84i32 {
+        for x in 0..320i32 {
+            if dmg
+                .rects()
+                .iter()
+                .any(|&r| x >= r.left && x < r.right && y >= r.top && y < r.bottom)
+            {
+                over(&mut want, &src, (0, 0), Rect::new(x, y, x + 1, y + 1));
+            }
+        }
+    }
+    assert_eq!(diff_pixels(&got, &want), 0, "alternating overflow mismatch");
+
+    // 2. Opaque sentinel & u16::MAX boundary lengths/offsets in CompactRun.
+    let cases: [(&str, u32, fn(usize) -> [u8; 4]); 6] = [
+        ("all_opaque_65535", 65535, |x| {
+            [(x & 255) as u8, 120, 200, 255]
+        }),
+        ("all_opaque_65536", 65536, |x| {
+            [(x & 255) as u8, 120, 200, 255]
+        }),
+        ("mixed_off_65534_len_5", 65545, |x| {
+            if (65534..65539).contains(&x) {
+                [200, 150, 100, 255]
+            } else {
+                [50, 40, 30, 128]
+            }
+        }),
+        ("mixed_off_65535_sentinel_guard", 65550, |x| {
+            if (65535..65545).contains(&x) {
+                [200, 150, 100, 255]
+            } else {
+                [50, 40, 30, 128]
+            }
+        }),
+        ("mixed_off_1_len_65536", 65538, |x| {
+            if (1..65537).contains(&x) {
+                [220, 180, 140, 255]
+            } else {
+                [60, 30, 20, 100]
+            }
+        }),
+        ("mixed_off_65534_len_65535", 131072, |x| {
+            if (65534..131069).contains(&x) {
+                [210, 170, 130, 255]
+            } else {
+                [40, 20, 10, 90]
+            }
+        }),
+    ];
+    for (name, w, fill) in cases {
+        let mut s = Pixmap::new(w, 1).expect("long src");
+        for (x, px) in s.data_mut().chunks_exact_mut(4).enumerate() {
+            px.copy_from_slice(&fill(x));
+        }
+        let cl = CompactLayer::new(&s);
+        let mut d_base = Pixmap::new(w, 1).expect("long dst");
+        for (x, px) in d_base.data_mut().chunks_exact_mut(4).enumerate() {
+            px.copy_from_slice(&[(x % 97) as u8, 40, 60, 255]);
+        }
+        for clip in [
+            Rect::new(0, 0, w as i32, 1),
+            Rect::new(65530.min(w as i32 - 1), 0, 65546.min(w as i32), 1),
+        ] {
+            let mut got = d_base.clone();
+            let mut want = d_base.clone();
+            cl.over(&mut got, (0, 0), clip);
+            over(&mut want, &s, (0, 0), clip);
+            assert_eq!(diff_pixels(&got, &want), 0, "{name} clip={clip:?}");
+        }
+    }
+}
+
+#[test]
+fn sprite_cell_odd_clipped_and_rotated_matches_scalar_reference() {
+    use std::f32::consts::{FRAC_PI_2, PI};
+    let mut rng = Rng(0x2468_ace0);
+    for (w, h) in [(3u32, 3u32), (15, 15), (17, 17), (31, 19), (48, 36)] {
+        let src = rng.picture(w, h);
+        let cell = SpriteCell::from_pixmap(&src);
+        let mut base = Pixmap::new(96, 96).expect("frame");
+        base.fill(Color::from_rgba8(24, 30, 38, 255));
+        for &(center, scale, angle, clip) in &[
+            ([48.0f32, 48.0f32], 1.0f32, 0.0f32, Rect::new(0, 0, 96, 96)),
+            ([48.5, 48.5], 1.0, 0.0, Rect::new(20, 20, 76, 76)),
+            ([2.0, 48.0], 1.0, 0.0, Rect::new(0, 0, 96, 96)),
+            ([94.0, 48.0], 1.0, 0.0, Rect::new(0, 0, 96, 96)),
+            ([48.35, 48.5], 1.0, 0.0, Rect::new(15, 15, 80, 80)),
+            ([48.3, 47.7], 1.0, PI, Rect::new(0, 0, 96, 96)),
+            ([48.3, 47.7], 1.0, -PI, Rect::new(18, 18, 78, 78)),
+            ([48.3, 47.7], 2.0, FRAC_PI_2, Rect::new(22, 24, 74, 72)),
+            ([48.3, 47.7], 1.0, 0.73, Rect::new(25, 25, 70, 70)),
+            ([48.3, 47.7], 1.0, -1.42, Rect::new(20, 22, 76, 74)),
+        ] {
+            let mut got = base.clone();
+            let mut want = base.clone();
+            cell.stamp(&mut got, center, scale, angle, clip);
+            scalar_stamp(&src, &mut want, center, scale, angle, clip);
+            assert_eq!(
+                diff_pixels(&got, &want),
+                0,
+                "{w}x{h} center={center:?} scale={scale} angle={angle} clip={clip:?}"
+            );
+        }
+        // Exact half-integer center at `-PI` and tiny angle where fixed-point `dv` rounds to 0:
+        // verify full vs clipped-strip invariance.
+        for &(center, angle) in &[([48.5f32, 48.5f32], -PI), ([48.0, 48.0], 1e-12)] {
+            let mut full = base.clone();
+            let mut strips = base.clone();
+            cell.stamp(&mut full, center, 1.0, angle, Rect::new(0, 0, 96, 96));
+            for x in (0..96).step_by(12) {
+                cell.stamp(&mut strips, center, 1.0, angle, Rect::new(x, 0, x + 12, 96));
+            }
+            assert_eq!(
+                diff_pixels(&full, &strips),
+                0,
+                "{w}x{h} strips center={center:?} angle={angle}"
+            );
+        }
+    }
+}
+
+#[test]
+fn convert_scaled_tile_seams_and_offset_1px_subregions_match_reference() {
+    let mut rng = Rng(0x3141_5926);
+    // Offset 1px-wide and 1px-tall subregions inside a larger backing pixmap.
+    let sub_src = rng.picture(64, 48);
+    for (region, dw, dh, rects) in [
+        (
+            Rect::new(31, 10, 32, 40),
+            7u32,
+            75u32,
+            &[Rect::new(31, 12, 32, 35)][..],
+        ),
+        (
+            Rect::new(10, 23, 55, 24),
+            101,
+            9,
+            &[Rect::new(12, 23, 50, 24)][..],
+        ),
+        (
+            Rect::new(62, 46, 64, 48),
+            15,
+            17,
+            &[Rect::new(60, 45, 70, 55)][..],
+        ),
+    ] {
+        let mut dmg = Damage::new();
+        for &r in rects {
+            dmg.add(r);
+        }
+        let mut got = vec![0xdead_beefu32; (dw * dh) as usize + 5];
+        let mut want = got.clone();
+        let mut got_dmg = Vec::new();
+        convert_region_scaled_into(&sub_src, region, &mut got, dw, dh, &dmg, &mut got_dmg)
+            .expect("convert");
+        let want_dmg = reference_convert_region_scaled(&sub_src, region, &mut want, dw, dh, &dmg);
+        assert_eq!(got_dmg, want_dmg, "subregion dmg {region:?} -> {dw}x{dh}");
+        assert_eq!(got, want, "subregion px {region:?} -> {dw}x{dh}");
+    }
+
+    // Horizontal tile seam boundaries around TILE=1024 and 2048.
+    let seam_src = rng.picture(1200, 19);
+    let full_dmg = Damage::full(Rect::new(0, 0, 1200, 19));
+    for dw in [1023u32, 1024, 1025, 2047, 2048, 2049] {
+        let dh = 35u32;
+        let mut got = vec![0xdead_beefu32; (dw * dh) as usize + 3];
+        let mut want = got.clone();
+        let mut got_dmg = Vec::new();
+        convert_region_scaled_into(
+            &seam_src,
+            Rect::new(0, 0, 1200, 19),
+            &mut got,
+            dw,
+            dh,
+            &full_dmg,
+            &mut got_dmg,
+        )
+        .expect("convert");
+        let want_dmg = reference_convert_region_scaled(
+            &seam_src,
+            Rect::new(0, 0, 1200, 19),
+            &mut want,
+            dw,
+            dh,
+            &full_dmg,
+        );
+        assert_eq!(got_dmg, want_dmg, "seam dmg {dw}x{dh}");
+        assert_eq!(got, want, "seam px {dw}x{dh}");
+    }
 }

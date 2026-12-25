@@ -13,7 +13,7 @@ use crate::{
 // Two sides plus four quarter-circle conics, each split into up to 16
 // quadratics and one extra edge at a vertical extremum (70 in total).
 const MAX_STACK_EDGES: usize = 96;
-const SMALL_TILE_W: usize = 256;
+const SMALL_TILE_W: usize = 512;
 const WIDE_TILE_W: usize = 4096;
 const AA_SHIFT: i32 = 2;
 /// Maximum coordinate magnitude safely representable in 24.6 fixed-point without overflow.
@@ -332,17 +332,25 @@ fn fill_edges_tile<const TILE_W: usize>(
 ) {
     let span_w = (x1 - x0) as usize;
     let start_sy = y0 << AA_SHIFT;
+    let end_sy = y1 << AA_SHIFT;
     for e in edges.iter_mut() {
         e.advance_to(start_sy);
     }
-    // Sort edges by entry scanline `first_y` once so each sub-scanline maintains an
-    // incremental active-edge list instead of rescanning every finished or future edge.
-    edges.sort_unstable_by_key(|e| e.first_y);
-    let live_end = edges.partition_point(|e| e.first_y < (y1 << AA_SHIFT));
-    let edges = &mut edges[..live_end];
-    if edges.is_empty() {
+    // Keep `edges` in original creation order and index live edges via a stack order table
+    // sorted by entry scanline `first_y`. Breaking coincident-`x` ties by original edge index
+    // preserves exact clip-invariant scanline winding order.
+    let mut order = [0u8; MAX_STACK_EDGES];
+    let mut n_live = 0usize;
+    for (idx, e) in edges.iter().enumerate() {
+        if e.first_y < end_sy {
+            order[n_live] = idx as u8;
+            n_live += 1;
+        }
+    }
+    if n_live == 0 {
         return;
     }
+    order[..n_live].sort_unstable_by_key(|&idx| edges[usize::from(idx)].first_y);
 
     let stride = dst.width() as usize;
     let pixels = dst.data_mut().as_chunks_mut::<4>().0;
@@ -358,9 +366,13 @@ fn fill_edges_tile<const TILE_W: usize>(
         for sub in 0..4 {
             let sy = (py << AA_SHIFT) + sub;
             let max_val = if sub == 3 { 63u16 } else { 64 };
-            while next_edge < edges.len() && edges[next_edge].first_y <= sy {
-                if edges[next_edge].last_y >= sy {
-                    active[na] = next_edge;
+            while next_edge < n_live {
+                let idx = usize::from(order[next_edge]);
+                if edges[idx].first_y > sy {
+                    break;
+                }
+                if edges[idx].last_y >= sy {
+                    active[na] = idx;
                     na += 1;
                 }
                 next_edge += 1;
@@ -371,9 +383,15 @@ fn fill_edges_tile<const TILE_W: usize>(
             for i in 1..na {
                 let (key, mut j) = (active[i], i);
                 let kx = edges[key].x;
-                while j > 0 && edges[active[j - 1]].x > kx {
-                    active[j] = active[j - 1];
-                    j -= 1;
+                while j > 0 {
+                    let prev = active[j - 1];
+                    let px = edges[prev].x;
+                    if px > kx || (px == kx && prev > key) {
+                        active[j] = prev;
+                        j -= 1;
+                    } else {
+                        break;
+                    }
                 }
                 active[j] = key;
             }

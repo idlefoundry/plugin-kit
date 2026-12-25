@@ -470,35 +470,48 @@ impl CompactLayer {
         let (mut min_x, mut min_y, mut max_x, mut max_y) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
 
         for (y, row) in image.data().as_chunks::<4>().0.chunks_exact(w).enumerate() {
+            const ALPHAS: u64 = 0xff00_0000_ff00_0000;
             let mut x = 0;
             while x < w {
-                if row[x][3] == 0 {
+                while let Some(chunk) = row[x..].first_chunk::<16>() {
+                    let (any, _) = compose::alpha_bounds(chunk);
+                    if any & ALPHAS == 0 {
+                        x += 16;
+                    } else {
+                        break;
+                    }
+                }
+                while x < w && row[x][3] == 0 {
                     x += 1;
-                    continue;
+                }
+                if x >= w {
+                    break;
                 }
                 let start = x;
-                let (mut best_lo, mut best_hi) = (start, start);
-                let mut cur_lo: Option<usize> = None;
                 let mut all_opaque = true;
-                while x < w && row[x][3] != 0 {
-                    if row[x][3] == 255 {
-                        cur_lo.get_or_insert(x);
-                    } else {
-                        all_opaque = false;
-                        if let Some(lo) = cur_lo.take()
-                            && x - lo > best_hi - best_lo
-                        {
-                            best_lo = lo;
-                            best_hi = x;
-                        }
+                let mut any_opaque = false;
+                while let Some(chunk) = row[x..].first_chunk::<16>() {
+                    let mut any_zero = false;
+                    let mut blk_all_op = true;
+                    let mut blk_any_op = false;
+                    for p in chunk {
+                        let a = p[3];
+                        any_zero |= a == 0;
+                        blk_all_op &= a == 255;
+                        blk_any_op |= a == 255;
                     }
-                    x += 1;
+                    if any_zero {
+                        break;
+                    }
+                    all_opaque &= blk_all_op;
+                    any_opaque |= blk_any_op;
+                    x += 16;
                 }
-                if let Some(lo) = cur_lo
-                    && x - lo > best_hi - best_lo
-                {
-                    best_lo = lo;
-                    best_hi = x;
+                while x < w && row[x][3] != 0 {
+                    let op = row[x][3] == 255;
+                    all_opaque &= op;
+                    any_opaque |= op;
+                    x += 1;
                 }
                 let yi = y as i32;
                 let left = start as i32;
@@ -507,22 +520,43 @@ impl CompactLayer {
                 min_y = min_y.min(yi);
                 max_x = max_x.max(right);
                 max_y = max_y.max(yi + 1);
+                let run_len = x - start;
                 let (opaque_off, opaque_len) = if all_opaque {
                     (CompactRun::ALL_OPAQUE_SENTINEL, 0)
-                } else {
-                    let off = best_lo - start;
+                } else if any_opaque && run_len >= 16 {
+                    let (mut best_lo, mut best_hi) = (0usize, 0usize);
+                    let mut cur_lo = usize::MAX;
+                    for (i, p) in row[start..x].iter().enumerate() {
+                        if p[3] == 255 {
+                            if cur_lo == usize::MAX {
+                                cur_lo = i;
+                            }
+                        } else if cur_lo != usize::MAX {
+                            if i - cur_lo > best_hi - best_lo {
+                                best_lo = cur_lo;
+                                best_hi = i;
+                            }
+                            cur_lo = usize::MAX;
+                        }
+                    }
+                    if cur_lo != usize::MAX && run_len - cur_lo > best_hi - best_lo {
+                        best_lo = cur_lo;
+                        best_hi = run_len;
+                    }
                     let len = best_hi - best_lo;
-                    if len > 0 && off < usize::from(u16::MAX) && len <= usize::from(u16::MAX) {
-                        (off as u16, len as u16)
+                    if len > 0 && best_lo < usize::from(u16::MAX) && len <= usize::from(u16::MAX) {
+                        (best_lo as u16, len as u16)
                     } else {
                         (0, 0)
                     }
+                } else {
+                    (0, 0)
                 };
                 runs.push(CompactRun {
                     y: yi,
                     left,
                     offset: pixels.len(),
-                    len: (x - start) as u32,
+                    len: run_len as u32,
                     opaque_off,
                     opaque_len,
                 });
@@ -679,11 +713,31 @@ impl CompactLayer {
         let (ax, ay) = (i64::from(at.0), i64::from(at.1));
         let y1_64 = i64::from(y1);
 
-        // Cache the merged, sorted, disjoint active x-intervals once per distinct scanline `y`
-        // so multiple runs on the same row intersect via a single O(1)-amortized two-pointer
-        // walk instead of rescanning and re-sorting all clips on every run.
+        // Cache merged, sorted, disjoint active x-intervals across every scanline in the
+        // current vertical band `[y, valid_until_y)` so consecutive rows with identical active
+        // damage rectangles reuse the merged interval list with zero rescanning or re-sorting.
+        #[inline]
+        fn sort_and_merge_intervals(ivs: &mut [(i32, i32)], count: usize) -> usize {
+            if count <= 1 {
+                return count;
+            }
+            ivs[..count].sort_unstable();
+            let mut m = 0usize;
+            for k in 1..count {
+                let (s, e) = ivs[k];
+                if s <= ivs[m].1 {
+                    ivs[m].1 = ivs[m].1.max(e);
+                } else {
+                    m += 1;
+                    ivs[m] = (s, e);
+                }
+            }
+            m + 1
+        }
+
         let mut cached_y = i32::MIN;
-        let mut row_ivs = [(0i32, 0i32); 64];
+        let mut valid_until_y = i32::MIN;
+        let mut row_ivs = [(0i32, 0i32); 128];
         let mut n_row_ivs = 0usize;
         let mut row_overflow = false;
         let mut iv_cursor = 0usize;
@@ -696,65 +750,55 @@ impl CompactLayer {
             let y = y64 as i32;
             if y != cached_y {
                 cached_y = y;
-                n_row_ivs = 0;
-                row_overflow = false;
                 iv_cursor = 0;
-                if nc <= clips.len() {
-                    for c in &clips[..nc] {
-                        if c.top <= y && y < c.bottom {
+                if y >= valid_until_y {
+                    n_row_ivs = 0;
+                    row_overflow = false;
+                    valid_until_y = y1;
+                    if nc <= clips.len() {
+                        for c in &clips[..nc] {
+                            if c.bottom <= y {
+                                continue;
+                            }
+                            if c.top > y {
+                                valid_until_y = valid_until_y.min(c.top);
+                                continue;
+                            }
+                            valid_until_y = valid_until_y.min(c.bottom);
                             row_ivs[n_row_ivs] = (c.left, c.right);
                             n_row_ivs += 1;
                         }
-                    }
-                    if n_row_ivs > 1 {
-                        row_ivs[..n_row_ivs].sort_unstable();
-                        let mut m = 0usize;
-                        for k in 1..n_row_ivs {
-                            let (s, e) = row_ivs[k];
-                            if s <= row_ivs[m].1 {
-                                row_ivs[m].1 = row_ivs[m].1.max(e);
-                            } else {
-                                m += 1;
-                                row_ivs[m] = (s, e);
+                        n_row_ivs = sort_and_merge_intervals(&mut row_ivs, n_row_ivs);
+                    } else {
+                        for r in damage.rects() {
+                            if r.bottom <= y {
+                                continue;
                             }
-                        }
-                        n_row_ivs = m + 1;
-                    }
-                } else {
-                    // For >64 damage rects, eagerly merge touching/overlapping x-intervals
-                    // on scanline `y` into the 64-slot stack buffer. Only a scanline with
-                    // >64 truly disjoint intervals falls back to direct streaming.
-                    for r in damage.rects() {
-                        if r.top <= y && y < r.bottom {
-                            let mut lo = r.left.max(frame_box.left);
-                            let mut hi = r.right.min(frame_box.right);
+                            let lo = r.left.max(frame_box.left);
+                            let hi = r.right.min(frame_box.right);
                             if lo >= hi {
                                 continue;
                             }
-                            let mut i = 0usize;
-                            while i < n_row_ivs {
-                                let (a, b) = row_ivs[i];
-                                if a <= hi && lo <= b {
-                                    lo = lo.min(a);
-                                    hi = hi.max(b);
-                                    n_row_ivs -= 1;
-                                    row_ivs[i] = row_ivs[n_row_ivs];
-                                    i = 0;
+                            if r.top > y {
+                                valid_until_y = valid_until_y.min(r.top);
+                                continue;
+                            }
+                            valid_until_y = valid_until_y.min(r.bottom);
+                            if !row_overflow {
+                                if n_row_ivs == row_ivs.len() {
+                                    n_row_ivs = sort_and_merge_intervals(&mut row_ivs, n_row_ivs);
+                                }
+                                if n_row_ivs < row_ivs.len() {
+                                    row_ivs[n_row_ivs] = (lo, hi);
+                                    n_row_ivs += 1;
                                 } else {
-                                    i += 1;
+                                    row_overflow = true;
                                 }
                             }
-                            if n_row_ivs < row_ivs.len() {
-                                row_ivs[n_row_ivs] = (lo, hi);
-                                n_row_ivs += 1;
-                            } else {
-                                row_overflow = true;
-                                break;
-                            }
                         }
-                    }
-                    if !row_overflow && n_row_ivs > 1 {
-                        row_ivs[..n_row_ivs].sort_unstable();
+                        if !row_overflow {
+                            n_row_ivs = sort_and_merge_intervals(&mut row_ivs, n_row_ivs);
+                        }
                     }
                 }
             }

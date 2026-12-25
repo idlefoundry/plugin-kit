@@ -2487,9 +2487,13 @@ impl<P: ClapPlugin> Wrapper<P> {
                 let (transport_ptr, transport_sample_idx) = transport_info;
                 if !transport_ptr.is_null() {
                     let context = &*transport_ptr;
-                    let transport_sample_offset = block_start.saturating_sub(transport_sample_idx);
 
                     transport.playing = context.flags & CLAP_TRANSPORT_IS_PLAYING != 0;
+                    let transport_sample_offset = if transport.playing {
+                        block_start.saturating_sub(transport_sample_idx)
+                    } else {
+                        0
+                    };
                     transport.recording = context.flags & CLAP_TRANSPORT_IS_RECORDING != 0;
                     transport.preroll_active =
                         Some(context.flags & CLAP_TRANSPORT_IS_WITHIN_PRE_ROLL != 0);

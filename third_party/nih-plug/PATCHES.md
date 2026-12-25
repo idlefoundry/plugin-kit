@@ -118,7 +118,8 @@ host, the editor and the saved state would not see:
     (`OWN_PARAM_CHANGES`, `src/wrapper/util.rs`), so nothing was allocated, locked or waited for
     on the audio thread; in CLAP this dedicated queue was later unified into the fixed-capacity
     monotonic output staging buffer of change 27 (which flushes sorted batches on overflow instead
-    of dropping).
+    of dropping, and floors repeated writes to the same parameter to that parameter's prior staged
+    timestamp so host-visible order matches write order whenever `out_events.try_push` accepts).
     And **at one sample, the host's parameter changes come before the events the plugin reads**,
     whatever the host's order, so that a controller setting a parameter follows the automation of
     it at that sample rather than winning or losing by chance: in VST3 the process call's events
@@ -395,11 +396,11 @@ Then update the commit above, and `nih_plug_xtask`'s `rev` in each plug-in's wor
       monotonic `min_output_time` floor so CLAP's non-decreasing `header.time` invariant holds
       even for out-of-order mixed events or bursts exceeding 1,024 events. Repeated writes to the
       same parameter during a cycle also floor their staged timestamp to the parameter's previous
-      staged timestamp so sorting never reorders same-parameter updates and the host always
-      converges to the plugin's final stored value.
+      staged timestamp so sorting never reorders same-parameter updates and the host converges to
+      the plugin's final stored value whenever `out_events.try_push` accepts the emitted events.
     - Mid-block `CLAP_EVENT_TRANSPORT` updates record their sample position so subsequent
       sub-blocks advance `Transport` beat/second positions from the latest transport event's
-      timestamp rather than frame 0.
+      timestamp rather than frame 0 while playing (and hold position when playback is stopped).
     - `pending_state_updates` guards the zero-capacity GUI state-restore channel check at the end
       of `process()` so the hot path avoids touching `crossbeam-channel` when no state restore is
       pending.

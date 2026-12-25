@@ -1761,3 +1761,65 @@ fn out_of_range_split_timestamp_clamps_without_oversized_slice() {
     }
     assert!((inst.get_value(gain_id) - 0.75).abs() < 1e-6);
 }
+
+#[test]
+fn stopped_mid_block_transport_holds_position_across_automation_split() {
+    let _lock = TEST_MUTEX.lock().expect("test lock");
+
+    const FRAMES: usize = 64;
+    let mut in_l = [1.0_f32; FRAMES];
+    let mut in_r = [1.0_f32; FRAMES];
+    let mut out_l = [0.0_f32; FRAMES];
+    let mut out_r = [0.0_f32; FRAMES];
+    let mut collector = OutEventCollector::with_capacity(16);
+
+    PROBE_METRICS.reset();
+    let mut inst = RawClapInstance::create();
+    let gain_id = inst.param_id("Gain");
+    inst.activate_and_start(FRAMES as u32);
+
+    // 48 kHz, 64 frames:
+    // - Sub-block 1 [0..16): playing at 0.0s -> pos_samples == 0
+    // - Sub-block 2 [16..32): stopped seconds-only transport (no IS_PLAYING, no HAS_TEMPO)
+    //   at frame 16 reporting 1.0s -> pos_samples == 48_000
+    // - Sub-block 3 [32..64): Gain split at frame 32 while stopped -> MUST hold pos_samples ==
+    //   48_000 (not advance to 48_016).
+    let initial_transport = make_transport(0, 0.0, 120.0);
+    let mut stopped_at_16 = make_transport(16, 1.0, 0.0);
+    stopped_at_16.flags = CLAP_TRANSPORT_HAS_SECONDS_TIMELINE;
+    let events = [
+        RawEvent {
+            transport: stopped_at_16,
+        },
+        param_value_ev(32, gain_id, 0.75),
+    ];
+
+    let ((), stats) = measure_allocs(|| {
+        inst.process_block_with_transport(
+            &mut in_l,
+            &mut in_r,
+            &mut out_l,
+            &mut out_r,
+            &events,
+            Some(&mut collector),
+            Some(&initial_transport),
+        );
+    });
+
+    assert_eq!(
+        stats,
+        AllocStats::default(),
+        "stopped mid-block transport split allocated: {stats:?}"
+    );
+    assert_eq!(PROBE_METRICS.sub_blocks.load(Ordering::Relaxed), 3);
+    let observed = [
+        PROBE_METRICS.transport_pos_samples[0].load(Ordering::Relaxed),
+        PROBE_METRICS.transport_pos_samples[1].load(Ordering::Relaxed),
+        PROBE_METRICS.transport_pos_samples[2].load(Ordering::Relaxed),
+    ];
+    assert_eq!(
+        observed,
+        [0, 48_000, 48_000],
+        "stopped transport must hold position across subsequent automation splits"
+    );
+}

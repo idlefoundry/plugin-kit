@@ -1416,7 +1416,8 @@ fn compact_layer_alternating_overflow_bands_and_opaque_sentinel_limits() {
     assert_eq!(diff_pixels(&got, &want), 0, "alternating overflow mismatch");
 
     // 2. Opaque sentinel & u16::MAX boundary lengths/offsets in CompactRun.
-    let cases: [(&str, u32, fn(usize) -> [u8; 4]); 6] = [
+    type OpaqueBoundaryCase = (&'static str, u32, fn(usize) -> [u8; 4]);
+    let cases: [OpaqueBoundaryCase; 6] = [
         ("all_opaque_65535", 65535, |x| {
             [(x & 255) as u8, 120, 200, 255]
         }),

@@ -39,6 +39,8 @@ pub struct Config {
     /// Requested hardware MIDI inputs. Empty with `auto_midi=false` disables them.
     pub midi_inputs: Vec<String>,
     /// A fresh session selects the first unambiguous input when one appears.
+    /// Linux skips ALSA's Midi Through loopback and treats a previous
+    /// automatic selection of that loopback as an empty selection.
     /// Once selected, that endpoint remains requested across restarts/hotplug.
     /// Explicit input choices, including Disable, turn this off. Legacy sessions
     /// without the flag retain their existing selection, including no inputs.

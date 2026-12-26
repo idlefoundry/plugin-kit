@@ -40,6 +40,13 @@ mod mac {
     #[allow(unsafe_code)]
     unsafe impl Send for Token {}
 
+    // SAFETY: a shared `&Token` gives no access to the activity (only `Debug`, which prints the
+    // pointer), so references to it may cross threads. Without this, `Server` is not `Sync` on
+    // macOS and an `Arc<Server>` cannot be kept in a `static`, as instruments keep it to shut
+    // the transport down (Malleant's `agent::SERVER` failed to compile on macOS).
+    #[allow(unsafe_code)]
+    unsafe impl Sync for Token {}
+
     // (objc 0.2's `msg_send!` asks after a `cargo-clippy` feature this crate does not have.)
     #[allow(unsafe_code, unexpected_cfgs)]
     impl Token {
@@ -73,5 +80,18 @@ mod mac {
                 let _: () = msg_send![self.0, release];
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    fn send_and_sync<T: Send + Sync>() {}
+
+    /// Instruments keep the server in a `static` (`Mutex<Option<Arc<Server>>>`), which needs it
+    /// `Send` and `Sync` on every system, macOS's activity token included.
+    #[test]
+    fn server_is_send_and_sync() {
+        send_and_sync::<super::Awake>();
+        send_and_sync::<crate::server::Server>();
     }
 }

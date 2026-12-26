@@ -47,12 +47,13 @@ fn simulator_errors_are_errors() {
 }
 
 #[test]
-fn work_directories_with_spaces_work() {
-    let Some(spice) = for_test("work_directories_with_spaces_work") else {
+fn relative_work_directories_with_spaces_work() {
+    let Some(spice) = for_test("relative_work_directories_with_spaces_work") else {
         return;
     };
-    let dir = tempfile::tempdir().expect("temp dir");
-    let work = dir.path().join("a dir with spaces");
+    let dir = tempfile::tempdir_in(".").expect("temp dir");
+    let work = std::path::Path::new(dir.path().file_name().expect("directory name"))
+        .join("a dir with spaces");
     let plots = spice
         .run("divider\nv1 a 0 2\nr1 a b 1k\nr2 b 0 1k\n", &["op"], &work)
         .expect("runs");

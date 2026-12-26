@@ -927,14 +927,56 @@ fn should_retry_after_poll(active: bool, stopped_by_user: bool, pending: bool) -
     !active && !stopped_by_user && !pending
 }
 
-/// Resolve the default once, when an input actually appears. Retaining the
-/// selected name prevents discovery order or an unplug from switching sources.
-fn resolve_default_midi(config: &mut Config, devices: &Devices) -> bool {
-    if !config.auto_midi || !config.midi_inputs.is_empty() {
+/// Match the Linux snd-seq-dummy names, including the short port name. Other
+/// clients can have a port called "Midi Through" and remain eligible.
+fn is_alsa_midi_through(name: &str) -> bool {
+    if !cfg!(target_os = "linux") {
         return false;
     }
+
+    // midir reports "client:port client_id:port_id" on ALSA.
+    let mut port = name.trim();
+    if let Some((label, address)) = port.rsplit_once(' ')
+        && let Some((client, number)) = address.split_once(':')
+        && client.parse::<u8>().is_ok()
+        && number.parse::<u8>().is_ok()
+    {
+        port = label.trim_end();
+    }
+    if let Some((client, label)) = port.split_once(':')
+        && client.trim_end().eq_ignore_ascii_case("Midi Through")
+    {
+        port = label.trim_start();
+    }
+    let Some((prefix, index)) = port.split_once('-') else {
+        return port.eq_ignore_ascii_case("Midi Through");
+    };
+    // Duplex ports have an additional :A or :B suffix.
+    let index = match index.split_once(':') {
+        Some((number, "A" | "B" | "a" | "b")) => number,
+        _ => index,
+    };
+    prefix.eq_ignore_ascii_case("Midi Through Port") && index.parse::<u8>().is_ok()
+}
+
+/// Resolve once, retaining the chosen name across reordering and unplug.
+/// Earlier versions could save the ALSA loopback as the sole automatic input.
+/// Clear that default even if we still have to wait for a controller.
+fn resolve_default_midi(config: &mut Config, devices: &Devices) -> bool {
+    if !config.auto_midi {
+        return false;
+    }
+    let cleared_through = match config.midi_inputs.as_slice() {
+        [] => false,
+        [name] if is_alsa_midi_through(name) => {
+            config.midi_inputs.clear();
+            true
+        }
+        _ => return false,
+    };
     let Some(name) = devices.midi_inputs.iter().find(|name| {
         !name.trim().is_empty()
+            && !is_alsa_midi_through(name)
             && devices
                 .midi_inputs
                 .iter()
@@ -943,7 +985,7 @@ fn resolve_default_midi(config: &mut Config, devices: &Devices) -> bool {
                 .count()
                 == 1
     }) else {
-        return false;
+        return cleared_through;
     };
     config.midi_inputs.push(name.clone());
     true
@@ -2359,6 +2401,106 @@ mod tests {
         ambiguous.midi_inputs = vec![String::new(), "Same".into(), "Same".into()];
         assert!(!resolve_default_midi(&mut automatic, &ambiguous));
         assert!(automatic.midi_inputs.is_empty());
+    }
+
+    const THROUGH: &str = "Midi Through:Midi Through Port-0 14:0";
+    const KEYBOARD: &str = "USB Keyboard:USB Keyboard MIDI 1 20:0";
+
+    fn midi_devices(names: &[&str]) -> Devices {
+        Devices {
+            midi_inputs: names.iter().copied().map(String::from).collect(),
+            ..Devices::default()
+        }
+    }
+
+    #[test]
+    fn automatic_midi_skips_alsa_through_only_on_linux() {
+        for through in [
+            THROUGH,
+            "MIDI Through Port-0",
+            "Midi Through",
+            "midi through:MIDI THROUGH Port-2:B 14:5",
+        ] {
+            let mut config = Config::initial();
+            let devices = midi_devices(&[through, KEYBOARD]);
+            assert!(resolve_default_midi(&mut config, &devices));
+            let expected = if cfg!(target_os = "linux") {
+                KEYBOARD
+            } else {
+                through
+            };
+            assert_eq!(config.midi_inputs, [expected], "{through}");
+            assert!(config.auto_midi);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn similarly_named_controllers_are_not_alsa_through_ports() {
+        for name in [
+            "Midi Through Controller",
+            "Midi Through:Keyboard 20:0",
+            "Virtual Keys:Midi Through Port-0 22:0",
+            "Midi Through Port-0 Pro",
+        ] {
+            assert!(!is_alsa_midi_through(name), "{name}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn through_alone_leaves_auto_midi_waiting_for_hotplug() {
+        let through_only = midi_devices(&[THROUGH]);
+        let ambiguous = midi_devices(&[THROUGH, "Same", "Same"]);
+        let plugged_in = midi_devices(&[THROUGH, "Same", "Same", KEYBOARD, "Other"]);
+        for (midi_inputs, changed) in [(vec![], false), (vec![THROUGH.into()], true)] {
+            let mut config = Config {
+                midi_inputs,
+                ..Config::initial()
+            };
+            assert_eq!(resolve_default_midi(&mut config, &through_only), changed);
+            assert!(config.auto_midi && config.midi_inputs.is_empty());
+            assert!(!resolve_default_midi(&mut config, &through_only));
+            assert!(!resolve_default_midi(&mut config, &ambiguous));
+            assert!(resolve_default_midi(&mut config, &plugged_in));
+            assert_eq!(config.midi_inputs, [KEYBOARD]);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn saved_through_default_upgrades_once_and_manual_choices_survive() {
+        let dir = tempfile::tempdir().expect("temp");
+        let path = dir.path().join("session.json");
+        let devices = midi_devices(&[THROUGH, KEYBOARD]);
+        let unplugged = midi_devices(&[THROUGH, "Other"]);
+        for (auto_midi, inputs, expected) in [
+            (true, vec![THROUGH], vec![KEYBOARD]),
+            (false, vec![THROUGH], vec![THROUGH]),
+            (false, vec![], vec![]),
+            (true, vec![THROUGH, "Other"], vec![THROUGH, "Other"]),
+        ] {
+            let config = Config {
+                auto_midi,
+                midi_inputs: inputs.iter().copied().map(String::from).collect(),
+                ..Config::initial()
+            };
+            let session = SessionFile::new("Test".into(), config, vec![]);
+            save_session(&path, &session).expect("seed session");
+            let mut restored = load_session(&path, "Test").expect("load").expect("session");
+            assert_eq!(
+                resolve_default_midi(&mut restored.config, &devices),
+                inputs != expected
+            );
+            assert_eq!(restored.config.midi_inputs, expected);
+            assert_eq!(restored.config.auto_midi, auto_midi);
+            save_session(&path, &restored).expect("save resolved session");
+            let mut next = load_session(&path, "Test")
+                .expect("reload")
+                .expect("session");
+            assert!(!resolve_default_midi(&mut next.config, &unplugged));
+            assert_eq!(next, restored);
+        }
     }
 
     /// A permission the test answers, as the user answers the prompt.

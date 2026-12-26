@@ -26,9 +26,10 @@ fn refs(x: &[Vec<f32>]) -> Vec<&[f32]> {
     x.iter().map(Vec::as_slice).collect()
 }
 
-/// Compares `a` and `b`, each a list of channels.
+/// Compares `a` and `b`, each a list of channels. Frame counts and metrics use
+/// complete frames only. Identity also requires all channel samples to match.
 pub fn compare(a: &[Vec<f32>], sr_a: u32, b: &[Vec<f32>], sr_b: u32) -> Comparison {
-    let len = |c: &[Vec<f32>]| c.first().map_or(0, Vec::len);
+    let len = |c: &[Vec<f32>]| c.iter().map(Vec::len).min().unwrap_or(0);
     let (na, nb) = (len(a), len(b));
     let n = na.min(nb);
     let channels = a.len().min(b.len());
@@ -71,7 +72,7 @@ pub fn compare(a: &[Vec<f32>], sr_a: u32, b: &[Vec<f32>], sr_b: u32) -> Comparis
     });
     let r = |x: Option<f64>, d: f64| x.map(|v| libm::round(v * d) / d);
     Comparison {
-        identical: na == nb && sr_a == sr_b && a.len() == b.len() && first.is_none(),
+        identical: sr_a == sr_b && first.is_none() && a == b,
         frames: (na, nb),
         sample_rates: (sr_a, sr_b),
         max_difference: max,
@@ -92,6 +93,18 @@ pub fn compare(a: &[Vec<f32>], sr_a: u32, b: &[Vec<f32>], sr_b: u32) -> Comparis
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uneven_channels_compare_only_complete_frames() {
+        let a = vec![vec![0.5, 0.25, 0.125], vec![0.25, 0.5]];
+        let mut b = a.clone();
+        b[0][2] = 0.0;
+        let result = compare(&a, 48_000, &b, 48_000);
+        assert_eq!(result.frames, (2, 2));
+        assert_eq!(result.first_difference, None);
+        assert!(!result.identical);
+        assert!(compare(&a, 48_000, &a, 48_000).identical);
+    }
 
     #[test]
     fn differences_are_located() {

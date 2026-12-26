@@ -76,8 +76,8 @@ fn lufs(z: f64) -> f64 {
 
 /// Mean squares of K-weighted channels summed, over windows of `w` frames every `hop`.
 fn blocks(prefix: &[Vec<f64>], w: usize, hop: usize) -> Vec<f64> {
-    let n = prefix[0].len() - 1;
-    if n < w {
+    let n = prefix.iter().map(|p| p.len() - 1).min().unwrap_or(0);
+    if w == 0 || hop == 0 || n < w {
         return Vec::new();
     }
     (0..=(n - w) / hop)
@@ -102,6 +102,7 @@ fn gated_mean(z: &[f64], relative: f64) -> Option<f64> {
     (!rel.is_empty()).then(|| rel.iter().sum::<f64>() / rel.len() as f64)
 }
 
+/// Measures loudness over complete frames shared by all channels.
 pub fn loudness(channels: &[&[f32]], sample_rate: u32) -> Loudness {
     let sr = f64::from(sample_rate);
     let [shelf, hp] = k_filter(sr);
@@ -171,6 +172,18 @@ pub fn loudness(channels: &[&[f32]], sample_rate: u32) -> Loudness {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loudness_uses_only_complete_frames() {
+        let left = vec![0.5; 20_000];
+        let right = vec![0.5; 19_199];
+        assert_eq!(loudness(&[&left, &right], 48_000).integrated, None);
+    }
+
+    #[test]
+    fn zero_sample_rate_has_no_loudness() {
+        assert_eq!(loudness(&[&[0.5]], 0).integrated, None);
+    }
 
     fn sine(hz: f64, amp: f64, secs: f64, sr: u32) -> Vec<f32> {
         (0..(secs * f64::from(sr)) as usize)

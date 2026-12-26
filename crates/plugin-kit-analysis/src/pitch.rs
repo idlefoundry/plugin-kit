@@ -33,6 +33,12 @@ fn note_name(hz: f64) -> String {
 }
 
 fn frame_pitch(x: &[f64], sr: f64) -> (Option<f64>, f64) {
+    let min_tau = ((sr / 2000.0) as usize).max(2);
+    let max_tau = W;
+    if min_tau >= max_tau {
+        return (None, 0.0);
+    }
+
     // r(tau) = sum_{j<W} x[j] x[j + tau], via FFT of size 4W.
     let n = 4 * W;
     let mut ar = vec![0.0; n];
@@ -53,7 +59,6 @@ fn frame_pitch(x: &[f64], sr: f64) -> (Option<f64>, f64) {
         prefix[i + 1] = prefix[i] + v * v;
     }
     let e0 = prefix[W];
-    let max_tau = W;
     let mut d = vec![0.0; max_tau];
     for tau in 1..max_tau {
         let e = prefix[tau + W] - prefix[tau];
@@ -70,9 +75,8 @@ fn frame_pitch(x: &[f64], sr: f64) -> (Option<f64>, f64) {
             1.0
         };
     }
-    let min_tau = (sr / 2000.0) as usize;
     let mut tau = None;
-    let mut t = min_tau.max(2);
+    let mut t = min_tau;
     while t < max_tau - 1 {
         if dn[t] < THRESHOLD {
             while t + 1 < max_tau - 1 && dn[t + 1] < dn[t] {
@@ -84,7 +88,7 @@ fn frame_pitch(x: &[f64], sr: f64) -> (Option<f64>, f64) {
         t += 1;
     }
     let Some(t) = tau else {
-        let best = dn[min_tau.max(2)..].iter().copied().fold(1.0f64, f64::min);
+        let best = dn[min_tau..].iter().copied().fold(1.0f64, f64::min);
         return (None, (1.0 - best).clamp(0.0, 1.0));
     };
     let (a, b, c) = (dn[t - 1], dn[t], dn[t + 1]);
@@ -124,6 +128,12 @@ pub fn pitch(mono: &[f64], sample_rate: u32) -> Pitch {
 mod tests {
     use super::*;
     use std::f64::consts::PI;
+
+    #[test]
+    fn rates_outside_the_lag_range_are_unvoiced() {
+        let pitch = pitch(&[0.0; 2 * W], 4_098_000);
+        assert_eq!(pitch.track, vec![(W as f64 / 2.0 / 4_098_000.0, None, 0.0)]);
+    }
 
     #[test]
     fn a_sine_and_a_saw_have_their_pitch() {
